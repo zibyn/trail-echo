@@ -3,12 +3,16 @@ package com.starsdom.trail.map
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.graphics.Color
@@ -22,6 +26,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.starsdom.trail.R
 import com.starsdom.trail.ui.Button
+import com.starsdom.trail.ui.Icon
 import com.starsdom.trail.ui.Sheet
 import com.starsdom.trail.ui.Space
 
@@ -48,15 +53,25 @@ fun LayerSheet(
   modifier: Modifier,
 ) {
   Sheet(modifier) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-      for (b in Basemap.entries) Column(
-        Modifier.weight(1f).heightIn(min = 72.dp)
-          .border(if (b == basemap) 2.dp else 1.dp, if (b == basemap) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small)
-          .clickable { onBasemap(b) }.padding(12.dp),
-      ) {
-        Text(b.label)
-        Text(b.offlineNote, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
-        if (b == Basemap.Satellite && overseas) Text("海外影像精度有限", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+    Row(Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+      for (b in Basemap.entries) {
+        val selected = b == basemap
+        Column(
+          Modifier.weight(1f).heightIn(min = 72.dp)
+            .border(if (selected) 2.dp else 1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.small)
+            .selectable(selected, role = Role.RadioButton) { onBasemap(b) }
+            .padding(12.dp),
+        ) {
+          Row(verticalAlignment = Alignment.Top) {
+            Text(b.label, Modifier.weight(1f))
+            // Selected mark is a shape, not just colour; the slot stays so switching does not reflow the label.
+            Box(Modifier.padding(start = 4.dp).size(20.dp), contentAlignment = Alignment.Center) {
+              if (selected) Icon(R.drawable.radio_button_checked_fill1_24px, null, tint = MaterialTheme.colorScheme.primary, size = 20.dp)
+            }
+          }
+          Text(b.offlineNote, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+          if (b == Basemap.Satellite && overseas) Text("海外影像精度有限", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
+        }
       }
     }
     Switch("等高线", contours, onClick = onContours)
