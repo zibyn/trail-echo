@@ -39,6 +39,36 @@ class TrackDbTest {
     assertEquals(emptyList<Waypoint>(), db.waypoints().filter { it.id == w })
   }
 
+  // 02: an unfinished recording is resumed, never doubled by a second start.
+  @Test fun startingWithAnUnfinishedTrackContinuesItInsteadOfMakingASecond() {
+    val first = db.startTrack(1000)
+    db.addPoint(first, 0, TrackPoint(2000, 34.0, 108.0, null))
+    assertEquals(first, db.startTrack(3000))
+    assertEquals(setOf(first), db.trackIds())
+    assertEquals(first, db.openTrack())
+    assertEquals(listOf(listOf(TrackPoint(2000, 34.0, 108.0, null))), db.segments(first))
+  }
+
+  // 02: once explicitly ended, starting again makes a new track.
+  @Test fun startingAfterEndingMakesANewTrack() {
+    val first = db.startTrack(1000)
+    db.endTrack(first, 2000)
+    val second = db.startTrack(3000)
+    assertTrue(second != first)
+    assertEquals(setOf(first, second), db.trackIds())
+    assertEquals(second, db.openTrack())
+  }
+
+  // 03: ending at the last point again never moves an ended track's end time.
+  @Test fun endingAtLastPointLeavesAnEndedTrackAlone() {
+    val id = db.startTrack(1000)
+    db.addPoint(id, 0, TrackPoint(2000, 34.0, 108.0, null))
+    db.endTrack(id, 5000)
+    db.endAtLastPoint(id)
+    assertFalse(db.isOpen(id))
+    assertEquals(5000L, db.pendingTracks().single { it.id == id }.endedAt)
+  }
+
   @Test fun recordingWithoutPointsGoesButItsWaypointsStay() {
     val id = db.startTrack(1000)
     val w = db.addWaypoint(id, 1500, 34.0, 108.0, null)

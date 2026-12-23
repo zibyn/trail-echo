@@ -80,8 +80,8 @@ import com.starsdom.trail.offline.Corridor
 import com.starsdom.trail.offline.corridor
 import com.starsdom.trail.recording.Cell
 import com.starsdom.trail.recording.CellRow
-import com.starsdom.trail.recording.Check
 import com.starsdom.trail.recording.DrawerTopLine
+import com.starsdom.trail.recording.PreTripResult
 import com.starsdom.trail.recording.PreTripRow
 import com.starsdom.trail.recording.Speech
 import com.starsdom.trail.recording.spokenRow
@@ -107,13 +107,21 @@ val TrackPeekHeight = 250.dp
  * a tap is [onTap]. Recording, the 窄条's line stays at its top (ADR 0012). A Surface: it takes every touch (#138).
  */
 @Composable
-fun StopDrawer(stop: DrawerStop, onUp: () -> Unit, onDown: () -> Unit, onTap: () -> Unit, onPeek: (Dp) -> Unit, content: @Composable ColumnScope.() -> Unit) {
+fun StopDrawer(
+  stop: DrawerStop, onUp: () -> Unit, onDown: () -> Unit, onTap: () -> Unit, onPeek: (Dp) -> Unit,
+  maxPeekHeight: Dp? = null,
+  content: @Composable ColumnScope.() -> Unit,
+) {
   var drag by remember { mutableFloatStateOf(0f) }
   val density = LocalDensity.current
   BoxWithConstraints(Modifier.fillMaxSize()) {
     DrawerSurface(
       Modifier.align(Alignment.BottomCenter).fillMaxWidth().animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec())
-        .then(when (stop) { DrawerStop.Peek -> Modifier; DrawerStop.Half -> Modifier.height(maxHeight / 2); DrawerStop.Full -> Modifier.height(maxHeight) })
+        .then(when {
+          stop == DrawerStop.Peek -> if (maxPeekHeight != null) Modifier.heightIn(max = maxPeekHeight) else Modifier
+          stop == DrawerStop.Half -> Modifier.height(maxHeight / 2)
+          else -> Modifier.height(maxHeight)
+        })
         // Full, the 提示条 goes over its foot instead of off the top.
         .then(if (stop == DrawerStop.Full) Modifier else Modifier.hintAnchor())
         .onSizeChanged { if (stop == DrawerStop.Peek) onPeek(with(density) { it.height.toDp() }) },
@@ -128,7 +136,9 @@ fun StopDrawer(stop: DrawerStop, onUp: () -> Unit, onDown: () -> Unit, onTap: ()
         contentAlignment = Alignment.Center,
       ) { Box(Modifier.size(40.dp, 4.dp).background(MaterialTheme.colorScheme.outline, RoundedCornerShape(2.dp))) }
       Box(Modifier.padding(horizontal = Space.L)) { DrawerTopLine() }
-      content()
+      // Keeping the map area, a short screen leaves the 窄条 scrollable rather than pushing the map keys out.
+      if (stop == DrawerStop.Peek) Column(Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState())) { content() }
+      else content()
     } }
   }
 }
@@ -170,8 +180,8 @@ fun ColumnScope.TrackDetail(
   imported: Boolean,
   recording: Boolean,
   teamTrack: Boolean,
-  /** The 出发前检查's items not right, on the 参考轨迹 (empty on others and when all are). */
-  preTrip: Set<Check>,
+  /** The 出发前检查 on the 参考轨迹; null on other tracks. */
+  preTrip: PreTripResult?,
   onPreTrip: () -> Unit,
   onBack: () -> Unit,
   onWeather: () -> Unit,
@@ -255,7 +265,7 @@ fun ColumnScope.TrackDetail(
   if (stop != DrawerStop.Peek) Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = Space.L, end = Space.L, bottom = Space.L)) {
     ElevationProfile(profile, Modifier.fillMaxWidth().height(120.dp).padding(vertical = Space.XS), stats.distanceM, color, atM = here?.atM.orEmpty())
     DirectionRow(reversed, onReversed)
-    PreTripRow(preTrip, onPreTrip)
+    preTrip?.let { PreTripRow(it, onPreTrip) }
   }
 }
 

@@ -65,6 +65,21 @@ class DataStripTest {
     assertFalse(s.dim)
   }
 
+  // 04: turning location off withdraws the live fix, so reference numbers that depend on it read 「—」 even if a
+  // stale projection was passed in; the recording's time goes on.
+  @Test fun noLiveFixDashesReferenceEvenWithAStaleAlongTrack() {
+    val s = strip(walked, null, ref(AlongTrack(listOf(6_000.0), 5.0)), fixAccuracyM = null)!!
+    assertEquals(listOf("—", "—", "1:05:32"), s.cells.map { it.value })
+  }
+
+  // 04: the expanded panel agrees with the strip: no live fix dashes the reference figures, walked totals stay.
+  @Test fun noLiveFixDashesPanelReferenceAndKeepsWalkedTotals() {
+    val cells = panel(walked, altitudeM = 1820.4, battery = 85, ref = ref(AlongTrack(listOf(6_000.0), 5.0)), fixAvailable = false)
+    assertEquals(listOf("3.2 km", "1:05:32", "↑320 m"), cells.take(3).map { it.value })
+    assertEquals(listOf(R.string.cell_along, R.string.cell_left, R.string.cell_left_ascent), cells.takeLast(3).map { it.label })
+    assertEquals(listOf("—", "—", "—"), cells.takeLast(3).map { it.value })
+  }
+
   @Test fun poorFixDims() {
     assertTrue(strip(walked, null, null, fixAccuracyM = POOR_FIX_M + 1)!!.dim)
   }
@@ -111,6 +126,23 @@ class DataStripTest {
     val s = strip(walked, pausedMs = 332_400, null, 5.0)!!
     assertTrue(s.dim)
     assertEquals(R.string.cell_paused to "0:05:32", s.texts()[1])
+  }
+
+  // 05: 暂停时长读屏可识别，变淡仍靠文字区分暂停与弱信号；记录用时停住，上拉面板保留停住的用时并显示暂停时长.
+  @Test fun pausedSpeaksItsDurationWhileWeakFixKeepsRecordingTime() {
+    val (stats, pausedMs) = liveStats(walked, lastPointMs = 3_932_000, since = 3_000_000, pausedAt = 3_932_000, now = 4_264_400)
+    val s = strip(stats, pausedMs, null, 5.0)!!
+    assertTrue(s.dim)
+    assertEquals(R.string.cell_paused to "0:05:32", s.texts()[1])
+    assertEquals(Speech.Duration(332_400), s.cells[1].speech)
+    val expanded = panel(stats, null, null, null, pausedMs = pausedMs)
+    assertEquals(R.string.cell_time to "1:05:32", expanded.first { it.label == R.string.cell_time }.let { it.label to it.value })
+    val paused = expanded.first { it.label == R.string.cell_paused }
+    assertEquals(R.string.cell_paused to "0:05:32", paused.let { it.label to it.value })
+    assertEquals(Speech.Duration(332_400), paused.speech)
+    val weak = strip(walked, null, null, POOR_FIX_M + 1)!!
+    assertTrue(weak.dim)
+    assertEquals(R.string.cell_time to "1:05:32", weak.texts()[1])
   }
 
   @Test fun panelHasNineAndTheReferenceThree() {

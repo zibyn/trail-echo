@@ -222,20 +222,29 @@ class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.
     }
   }
 
-  fun startTrack(now: Long): Long = writableDatabase.insertOrThrow("track", null, ContentValues().apply { put("started_at", now); put("added_at", now) }).also { wrote() }
+  /** The unfinished track if there is one, else a new one (02): checked and created together, never a second open track. */
+  fun startTrack(now: Long): Long = atomically {
+    val open = rawQuery("SELECT id FROM track WHERE ended_at IS NULL AND NOT deleted AND trashed = 0 ORDER BY id DESC LIMIT 1", null).use { c ->
+      if (c.moveToFirst()) c.getLong(0) else null
+    }
+    open ?: insertOrThrow("track", null, ContentValues().apply { put("started_at", now); put("added_at", now) }).also { wrote() }
+  }
 
   fun endTrack(id: Long, now: Long) {
     writableDatabase.update("track", ContentValues().apply { put("ended_at", now) }, "id = ?", arrayOf(id.toString()))
     changed()
   }
 
-  /** Ends [id] at its last point (for a recording whose process was killed). */
-  fun endAtLastPoint(id: Long) {
-    writableDatabase.execSQL(
-      "UPDATE track SET ended_at = coalesce((SELECT max(time) FROM point WHERE track_id = id), started_at) WHERE id = ?",
-      arrayOf(id),
-    )
-    changed()
+  /** Ends [id] at its last point (for a recording whose process was killed); false if it had already ended. */
+  fun endAtLastPoint(id: Long): Boolean {
+    val ended = writableDatabase.compileStatement(
+      "UPDATE track SET ended_at = coalesce((SELECT max(time) FROM point WHERE track_id = track.id), started_at) WHERE id = ? AND ended_at IS NULL",
+    ).use { statement ->
+      statement.bindLong(1, id)
+      statement.executeUpdateDelete()
+    }
+    if (ended > 0) changed()
+    return ended > 0
   }
 
   /** A recording that never got a point (C3-28): gone, its 标注 kept on their own. */
@@ -246,11 +255,18 @@ class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.
     delete("track", "id = ?", arrayOf(id.toString()))
   }
 
-  /** A track never ended: its recording was killed, or is running now. */
-  fun openTrack(): Long? =
-    readableDatabase.rawQuery("SELECT id FROM track WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1", null).use { c ->
-      if (c.moveToFirst()) c.getLong(0) else null
+  /** Every track never ended, newest first (02/04). */
+  fun openTracks(): List<Long> =
+    readableDatabase.rawQuery("SELECT id FROM track WHERE ended_at IS NULL AND NOT deleted AND trashed = 0 ORDER BY id DESC", null).use { c ->
+      buildList { while (c.moveToNext()) add(c.getLong(0)) }
     }
+
+  /** A track never ended: its recording was killed, or is running now. */
+  fun openTrack(): Long? = openTracks().firstOrNull()
+
+  /** Whether track [id] still exists unended (02): it may be continued, never an ended one. */
+  fun isOpen(id: Long): Boolean =
+    readableDatabase.rawQuery("SELECT 1 FROM track WHERE id = ? AND ended_at IS NULL AND NOT deleted AND trashed = 0", arrayOf(id.toString())).use { it.moveToFirst() }
 
   fun lastSegment(trackId: Long): Int =
     readableDatabase.rawQuery("SELECT coalesce(max(segment), 0) FROM point WHERE track_id = ?", arrayOf(trackId.toString())).use { c ->

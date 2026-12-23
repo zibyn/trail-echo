@@ -50,6 +50,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -71,6 +72,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -93,9 +95,11 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -156,6 +160,7 @@ import com.starsdom.trail.map.defaultWaypointName
 import com.starsdom.trail.map.fitCamera
 import com.starsdom.trail.map.freshFix
 import com.starsdom.trail.map.inView
+import com.starsdom.trail.map.liveFix
 import com.starsdom.trail.map.moveCamera
 import com.starsdom.trail.map.nearbyName
 import com.starsdom.trail.map.nearbyTracks
@@ -212,7 +217,7 @@ import com.starsdom.trail.offline.nearbyBbox
 import com.starsdom.trail.offline.outlineBox
 import com.starsdom.trail.offline.packageOutline
 import com.starsdom.trail.offline.pmtilesKind
-import com.starsdom.trail.offline.readPackage
+import com.starsdom.trail.offline.readPackages
 import com.starsdom.trail.offline.storage
 import com.starsdom.trail.offline.trackRequest
 import com.starsdom.trail.offline.trailClient
@@ -228,16 +233,21 @@ import com.starsdom.trail.recording.PREF_OFF_TRACK
 import com.starsdom.trail.recording.PREF_REFERENCE
 import com.starsdom.trail.recording.PREF_TRACK_REVERSED
 import com.starsdom.trail.recording.PREF_TRACK_START
+import com.starsdom.trail.recording.OfflineStatus
+import com.starsdom.trail.recording.OfflineTarget
 import com.starsdom.trail.recording.PhoneState
+import com.starsdom.trail.recording.PreTripResult
 import com.starsdom.trail.recording.PreTripSheet
+import com.starsdom.trail.recording.offlineStatus
+import com.starsdom.trail.recording.preTrip
 import com.starsdom.trail.recording.RecordingNow
 import com.starsdom.trail.recording.RecordingService
 import com.starsdom.trail.recording.Reference
 import com.starsdom.trail.recording.battery
 import com.starsdom.trail.recording.brandNote
 import com.starsdom.trail.recording.buzz
-import com.starsdom.trail.recording.covered
 import com.starsdom.trail.recording.failing
+import com.starsdom.trail.recording.keptSkips
 import com.starsdom.trail.recording.reminders
 import com.starsdom.trail.search.Place
 import com.starsdom.trail.search.SearchScreen
@@ -334,6 +344,8 @@ import com.starsdom.trail.ui.MarkKey
 import com.starsdom.trail.ui.PREF_LEFT_HANDED
 import com.starsdom.trail.ui.Page
 import com.starsdom.trail.ui.PauseBar
+import com.starsdom.trail.ui.RecordActions
+import com.starsdom.trail.ui.RecordState
 import com.starsdom.trail.ui.SettingsScreen
 import com.starsdom.trail.ui.SourcesScreen
 import com.starsdom.trail.ui.Space
@@ -482,10 +494,22 @@ class MainActivity : ComponentActivity() {
   }
   /** System location on (状态条, ux-v2 §3.6). */
   private var locationOn by mutableStateOf(true)
+  /** Wall clock ms when system location was last turned back on; a fix measured before then isn't live. */
+  private var locationReenabledAt by mutableStateOf<Long?>(null)
+  /** 04: the map's last live fix, for the 出发前检查 read outside composition (remind, download, onResume). */
+  private var mapHereFix: TrackPoint? = null
+  /** Completed packages cache, read again only when [filesVersion] changes: 出发前检查 runs on every fix. */
+  private var packagesVersion = -1
+  private var cachedPackages: List<OfflinePackage> = emptyList()
   private val locationSwitch = object : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) = readLocationOn()
   }
-  private fun readLocationOn() { locationOn = LocationManagerCompat.isLocationEnabled(getSystemService(LocationManager::class.java)) }
+  private fun readLocationOn() {
+    val on = LocationManagerCompat.isLocationEnabled(getSystemService(LocationManager::class.java))
+    if (on && !locationOn) locationReenabledAt = System.currentTimeMillis()
+    if (!on) locationReenabledAt = null
+    locationOn = on
+  }
   private var nearbyTracks by mutableStateOf(listOf<NearbyTrack>())
   /** Where the 周边路网 is being looked up, a spinner there after 300 ms (§8.2 第 14 条). */
   private var nearbyAt by mutableStateOf<Position?>(null)
@@ -510,6 +534,25 @@ class MainActivity : ComponentActivity() {
   private var importing by mutableStateOf(false)
   /** Unfinished track left by a killed recording, its line on the map until 继续 / 结束 (§8.3 第 18 条). */
   private var unfinishedTrack by mutableStateOf<Long?>(null)
+  /** 02: where an unfinished track's recovery stands, shared by the 主键 and the 提示条. */
+  private sealed interface Recovery {
+    data object Checking : Recovery
+    data object Idle : Recovery
+    data class Pending(val id: Long) : Recovery
+    data class Deciding(val id: Long, val resume: Boolean) : Recovery
+  }
+  private var recovery by mutableStateOf<Recovery>(Recovery.Checking)
+  /** The sticky 中断提示条 this activity put up, so it can be taken down once the service confirms. */
+  private var recoveryHint: Hint? = null
+  private val recordActions by lazy {
+    RecordActions(
+      startNew = { record() },
+      pause = { recordingAction("pause"); buzz() },
+      resumePaused = { recordingAction("resume"); buzz() },
+      continueTrack = ::continueRecovery,
+      endTrack = ::endRecovery,
+    )
+  }
   /** ▶ waits for the system location switch, turned on in its settings (§8.3 第 2 条). */
   private var startAfterSwitch = false
   /** ▶ waits for the location permission it asked for, rather than a team or the 出发前检查. */
@@ -638,8 +681,21 @@ class MainActivity : ComponentActivity() {
     fixAsked = false
     if (startAfterGrant) {
       // §8.3 第 2 条: granted, on to the switch and the start; refused (or only approximate), it stays, 去开启 at hand.
-      if (granted[Manifest.permission.ACCESS_FINE_LOCATION] == true) record(resumeAfterGrant)
-      else hint = locationDeniedHint()
+      val resume = resumeAfterGrant
+      val fine = granted[Manifest.permission.ACCESS_FINE_LOCATION] == true
+      if (resume != null) {
+        val deciding = recovery as? Recovery.Deciding
+        if (deciding != null && deciding.resume && deciding.id == resume) {
+          if (fine) requestStart(resume)
+          else {
+            recovery = Recovery.Pending(resume)
+            hint = locationDeniedHint()
+            offerRecoveryHint(resume)
+          }
+        }
+      } else if (recovery is Recovery.Idle) {
+        if (fine) requestStart(null) else hint = locationDeniedHint()
+      }
     }
     startAfterGrant = false
     teamAsked = false
@@ -690,7 +746,6 @@ class MainActivity : ComponentActivity() {
       assets.open("data/$f").use { input -> File(dir, "$f.tmp").outputStream().use { input.copyTo(it) } }
       File(dir, "$f.tmp").renameTo(out)
     }
-    if (RecordingService.activeTrack.value == null) lifecycleScope.launch { library.openTrack()?.let(::offerRecovery) }
     // 强制升级 (#118): asked once a launch; offline, nothing is asked and nothing is locked.
     // A thread, not lifecycleScope: a rotation before the answer would cancel it, and only the first onCreate asks.
     if (savedInstanceState == null) thread { runCatching { if (runBlocking { net.outdated(BuildConfig.VERSION_CODE.toLong()) }) ClientOutdated.prompt.value = true } }
@@ -733,8 +788,22 @@ class MainActivity : ComponentActivity() {
       leftForSwitch = startAfterSwitch
       startAfterGrant = it.getBoolean("startAfterGrant")
       resumeAfterGrant = it.getLong("resumeAfterGrant").takeIf { id -> id != 0L }
+      // 02: an interrupted recording waits for the same permission/location answer or 继续/结束 after a rotation.
+      val resume = resumeAfterGrant
+      when {
+        resume != null && (startAfterGrant || startAfterSwitch) -> {
+          recovery = Recovery.Deciding(resume, resume = true)
+          unfinishedTrack = resume
+        }
+        startAfterGrant || startAfterSwitch -> recovery = Recovery.Idle
+        else -> it.getLong("unfinishedTrack", 0L).takeIf { id -> id != 0L }?.let {
+          recovery = Recovery.Pending(it)
+          unfinishedTrack = it
+        }
+      }
       // 周边路网's tracks aren't kept: its drawer can't come back.
       it.getBundle("drawers")?.let { saved -> drawers = decodeFromSavedState(Drawers.serializer(), saved).close(Drawer.Nearby) }
+      it.getLong("locationReenabledAt", -1L).takeIf { t -> t >= 0L }?.let { locationReenabledAt = it }
       // Kept so a photo picked after the activity was recreated still lands on its 标注.
       editName = it.getString("editName").orEmpty()
       editDescription = it.getString("editDescription").orEmpty()
@@ -744,6 +813,16 @@ class MainActivity : ComponentActivity() {
       searchQuery = it.getString("searchQuery").orEmpty()
     } ?: openedFile(intent)
     openedChat(intent)
+    // 02: on cold start, look for an interrupted recording before the 主键 may make a new one; a stale answer is ignored.
+    when {
+      RecordingService.activeTrack.value != null -> {
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+      }
+      recovery is Recovery.Checking -> verifyRecovery(null)
+      recovery is Recovery.Pending -> verifyRecovery((recovery as Recovery.Pending).id)
+      else -> (recovery as? Recovery.Deciding)?.takeIf { it.resume }?.let { verifyDeciding(it.id) }
+    }
     // 首次打开 (§8.1): one 介绍 asking for location, until answered either way; nothing to ask if it's given already.
     if (!prefs.getBoolean(PREF_INTRO_ANSWERED, false)) {
       if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) answerIntro()
@@ -864,10 +943,23 @@ class MainActivity : ComponentActivity() {
       var measureTo by remember { mutableStateOf<Position?>(null) }
       val trackList = rememberLazyListState()
       val update by Updates.available.collectAsState()
+      val me = rememberMyLocation()
+      // 04: one live position for the map, follow, 状态条 and 参考轨迹; off, re-enabling or stale means none.
+      val fix by remember(now, locationOn, locationReenabledAt) {
+        derivedStateOf { me.freshFix(locationOn, locationReenabledAt, System.currentTimeMillis()) }
+      }
       // 出发前检查 as the phone is now: read again on coming back (from a system dialog or settings) and as things change.
-      // Only while something shows it: reading it isn't free.
+      // Only while something shows it: reading it isn't free. A new fix, package or loaded 参考轨迹 updates it in place.
       val preTripShown = Page.PreTrip in pages || Page.Settings in pages || detailTrack != null && detailTrack == referenceTrack
-      val preTripFailing = remember(preTripShown, resumes, locationOn, filesVersion, referenceDetail, online) { if (preTripShown) failing(phoneState()) else emptySet() }
+      val mapFix = fix?.let { TrackPoint(it.measuredAt.toEpochMilliseconds(), it.position.latitude, it.position.longitude, null) }
+      SideEffect { mapHereFix = mapFix }
+      val preTripHere = remember(mapFix, now, resumes, locationOn, locationReenabledAt) {
+        val current = currentFix()?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }
+        liveHere(mapFix, current, locationOn, locationReenabledAt, System.currentTimeMillis())
+      }
+      val preTrip = remember(preTripShown, resumes, locationOn, filesVersion, trashedFiles, referenceTrack, referenceDetail, online, preTripHere) {
+        if (preTripShown) preTrip(phoneState(preTripHere)) else PreTripResult(emptySet(), OfflineStatus.Unknown)
+      }
       // 轨迹详情's height in the drawer, and its 窄条's, which the map's keys stand on.
       var detailStop by rememberSaveable { mutableStateOf(DrawerStop.Peek) }
       var peekHeight by remember { mutableStateOf(TrackPeekHeight) }
@@ -895,7 +987,8 @@ class MainActivity : ComponentActivity() {
       var follow by remember { mutableStateOf(Follow.Off) }
       // The compass was tapped while following: level the map on the way back onto me.
       var level by remember { mutableStateOf(false) }
-      val me = rememberMyLocation()
+      // 04: without a live fix the button and camera aren't following; [follow] keeps the choice to resume on a new one.
+      val liveFollow = if (fix != null) follow else Follow.Off
       val state = rememberMapState(
         baseStyle = BaseStyle.Json(style),
         // §8.1: all of China until there's a fix.
@@ -942,16 +1035,19 @@ class MainActivity : ComponentActivity() {
         }
         outlined?.takeIf { it.second in hints }?.let { (pkg) -> CasedLine("package-outline", remember(pkg) { packageOutline(pkg) }, MaterialTheme.colorScheme.primary, OVERLAY_WIDTH) }
         // §3.2: not recording, with a 参考轨迹, a poor fix greys the dot with the bar's numbers (same fix as the bar).
-        val greyDot = recording == null && referenceTrack != null && me.freshFix()?.let { poorFix(it.horizontalAccuracy?.inMeters) } == true
-        val meColor = if (greyDot) MaterialTheme.colorScheme.onSurfaceVariant else semantic.me
-        LocationIndicatorLayer(
-          id = "me", locationState = me,
-          topImage = image(remember(meColor, stroke) { MeDotPainter(meColor, stroke) }, DpSize(22.dp, 22.dp)),
-          bearingImage = image(if (me.lastHeading == null) NoPainter else remember(meColor) { MeBeamPainter(meColor) }, DpSize(96.dp, 96.dp)),
-          // Its accuracy: with only 大致位置, all there is (§8.1).
-          accuracyRadiusColor = meColor.copy(alpha = 0.15f),
-          accuracyRadiusBorderColor = meColor.copy(alpha = 0.4f),
-        )
+        // 04: off, stale or before a new fix after re-enabling, no blue dot or beam at all.
+        fix?.let { live ->
+          val greyDot = recording == null && referenceTrack != null && poorFix(live.horizontalAccuracy?.inMeters)
+          val meColor = if (greyDot) MaterialTheme.colorScheme.onSurfaceVariant else semantic.me
+          LocationIndicatorLayer(
+            id = "me", locationState = me,
+            topImage = image(remember(meColor, stroke) { MeDotPainter(meColor, stroke) }, DpSize(22.dp, 22.dp)),
+            bearingImage = image(if (me.lastHeading == null) NoPainter else remember(meColor) { MeBeamPainter(meColor) }, DpSize(96.dp, 96.dp)),
+            // Its accuracy: with only 大致位置, all there is (§8.1).
+            accuracyRadiusColor = meColor.copy(alpha = 0.15f),
+            accuracyRadiusBorderColor = meColor.copy(alpha = 0.4f),
+          )
+        }
         // 标注 over 我的位置, so one just made shows (#144); not over 「起」「终」.
         // 标注 as a symbol layer: MapLibre's collision placement thins them out as you zoom out, and they
         // don't swallow map gestures the way per-标注 composables did.
@@ -988,18 +1084,18 @@ class MainActivity : ComponentActivity() {
       var locatePending by remember { mutableStateOf(false) }
       LaunchedEffect(locatePending) {
         if (!locatePending) return@LaunchedEffect
-        snapshotFlow { me.lastLocation }.filterNotNull().first()
+        snapshotFlow { me.freshFix(locationOn, locationReenabledAt, System.currentTimeMillis()) }.filterNotNull().first()
         follow = Follow.On
         locatePending = false
       }
-      FollowCamera(state, me, follow, level, onLevelled = { level = false }, onDragged = { follow = Follow.Off })
+      FollowCamera(state, me, liveFollow, level, onLevelled = { level = false }, onDragged = { follow = Follow.Off })
       // Location switched back on: the provider gave up while it was off.
       LaunchedEffect(Unit) { snapshotFlow { locationOn }.drop(1).collect { if (it) me.retry() } }
       LaunchedEffect(state) {
         // §3.5: fly to where I am once there's a fix, unless the camera has moved meanwhile (a drag, a search, 轨迹详情).
         state.awaitViewport() // a move before the map is attached is lost
         val start = state.cameraPosition.target
-        val at = snapshotFlow { me.lastLocation?.position }.filterNotNull().first()
+        val at = snapshotFlow { me.freshFix(locationOn, locationReenabledAt, System.currentTimeMillis())?.position }.filterNotNull().first()
         if (state.cameraPosition.target == start) state.moveCamera(this@MainActivity, state.cameraPosition.copy(target = at, zoom = 12.0), Motion.FOCUS)
       }
       LaunchedEffect(state) { snapshotFlow { (state.cameraPosition.zoom * 4).roundToInt() / 4.0 }.collect { markZoom = it } }
@@ -1088,7 +1184,7 @@ class MainActivity : ComponentActivity() {
         }
       }
       // Where 搜索 counts distances from (§8.2 第 1 条): me, else the map's centre.
-      fun searchFrom() = (me.freshFix()?.position ?: state.cameraPosition.target).let { it.latitude to it.longitude }
+      fun searchFrom() = (fix?.position ?: state.cameraPosition.target).let { it.latitude to it.longitude }
       LaunchedEffect(searchQuery, searchTries) {
         val q = searchQuery.trim()
         searchNote = null
@@ -1165,24 +1261,47 @@ class MainActivity : ComponentActivity() {
         fitTrack(listOf(Position(longitude = w.lon, latitude = w.lat)), window.second / 2, maxOf(state.cameraPosition.zoom, 14.0))
       }
       val paused by RecordingService.paused.collectAsState()
+      val recordState = recording?.let { if (paused) RecordState.Paused(it) else RecordState.Recording(it) } ?: when (val r = recovery) {
+        Recovery.Checking -> RecordState.Checking
+        Recovery.Idle -> RecordState.Idle
+        is Recovery.Pending -> RecordState.Recovery(r.id)
+        is Recovery.Deciding -> RecordState.Deciding
+      }
       // ponytail: recomputes the whole track's stats on each point (5 s at most); keep running stats in the service if long tracks lag.
       val recorded = remember(recording, recordingLine) { recording?.let { trackStats(recordingLine) to recordingLine.lastOrNull()?.lastOrNull()?.timeMs } }
       // 用时 runs on between points (and without a fix), refreshed with them and [now]; paused, it stands still.
       val live = recorded?.let { (stats, last) ->
         if (paused || last == null) stats else stats.copy(durationMs = stats.durationMs + (System.currentTimeMillis() - last).coerceAtLeast(0))
       }
-      // §3.3: recording starts with the map following me.
+      // §3.3: recording starts with the map following me. 02: recovery is confirmed only once the service says so.
       LaunchedEffect(recording) {
-        if (recording != null && follow == Follow.Off) locatePending = true
-        // The 参考轨迹抽屉 and 在轨迹上选 are for before setting off.
-        if (recording != null) { drawers = drawers.close(Drawer.Reference); endStartPick() }
+        if (recording != null) {
+          when (val d = recovery) {
+            is Recovery.Deciding -> if (d.resume && d.id == recording) {
+              recovery = Recovery.Idle
+              unfinishedTrack = null
+              dismissRecoveryHint()
+            }
+            is Recovery.Pending -> if (d.id == recording) {
+              recovery = Recovery.Idle
+              unfinishedTrack = null
+              dismissRecoveryHint()
+            }
+            Recovery.Checking -> {
+              recovery = Recovery.Idle
+              unfinishedTrack = null
+            }
+            Recovery.Idle -> {}
+          }
+          if (follow == Follow.Off) locatePending = true
+          // The 参考轨迹抽屉 and 在轨迹上选 are for before setting off.
+          drawers = drawers.close(Drawer.Reference); endStartPick()
+        }
       }
-      // Re-read every 30 s ([now]), so a fix going stale shows as none.
-      val fix = remember(now, me.lastLocation) { me.freshFix() }
       val referenceAt = referenceWalked?.let { w -> fix?.let { f -> remember(f, w) { alongTrack(f.position.latitude, f.position.longitude, w) } } }
       val offTrack by RecordingService.offTrack.collectAsState()
-      // ux-v3 §5.3: the 窄条's 参考 and recording; 偏离 only counts while recording.
-      val reference = referenceStats?.let { Reference(it.distanceM, referenceAt, it.profile, offTrack && recording != null) }
+      // ux-v3 §5.3: the 窄条's 参考 and recording; 偏离 only counts while recording with a live fix.
+      val reference = referenceStats?.let { Reference(it.distanceM, referenceAt, it.profile, offTrack && recording != null && fix != null) }
       val since by RecordingService.since.collectAsState()
       val pausedAt by RecordingService.pausedAt.collectAsState()
       val recordingNow = recorded?.let { (stats, last) -> RecordingNow(stats, last, since, pausedAt) }
@@ -1228,7 +1347,7 @@ class MainActivity : ComponentActivity() {
           Box(Modifier.fillMaxSize()) {
             NavDisplay(pages, sceneStrategies = listOf(PageStrategy()), entryProvider = entryProvider {
               entry<MapRoot> {
-                Box(Modifier.fillMaxSize()) {
+                BoxWithConstraints(Modifier.fillMaxSize()) {
                   MaplibreMap(
                     modifier = Modifier.fillMaxSize(),
                     state = state,
@@ -1258,7 +1377,7 @@ class MainActivity : ComponentActivity() {
                             chatPin = null
                             // 我的位置 takes a tap out of a team (§5.4): 分享坐标 / 标注这里. In a team, the 对话's 📍 位置 does it.
                             val tapped = e.position
-                            val mine = me.lastLocation?.position
+                            val mine = fix?.position
                             if (measureFrom == null && tapped != null && mine != null && team?.ended != false &&
                               FloatArray(1).also { Location.distanceBetween(tapped.latitude, tapped.longitude, mine.latitude, mine.longitude, it) }[0] <= tapRadiusM(tapped.latitude, state.cameraPosition.zoom)) {
                               drawers = drawers.open(Drawer.Me)
@@ -1298,6 +1417,14 @@ class MainActivity : ComponentActivity() {
                   }
                   // §2.2: the 惯用手 side; the top bar and 底栏 don't mirror.
                   val handed = if (leftHanded) Alignment.Start else Alignment.End
+                  // 地图浮层 text stops at 1.3× (§4.3); pages and drawers stay at the system's 2×.
+                  val density = LocalDensity.current
+                  val overlayDensity = remember(density) { Density(density.density, density.fontScale.coerceAtMost(1.3f)) }
+                  var topOverlayHeight by remember { mutableStateOf(0.dp) }
+                  var keysHeight by remember { mutableStateOf(0.dp) }
+                  var fullKeysHeight by remember { mutableStateOf(0.dp) }
+                  var pauseHeight by remember { mutableStateOf(0.dp) }
+                  var stripOpen by remember { mutableStateOf(false) }
                   // Recording, paused too: the layout stays, the 底栏's ▶ is ⏸ and a data line shows (ux-v3 §5.1).
                   val active = recording != null
                   val teamUnread = teamState.unread.isNotEmpty()
@@ -1329,7 +1456,7 @@ class MainActivity : ComponentActivity() {
                   }
                   fun openLayers() { drawers = if (layers) drawers.close(Drawer.Layers) else drawers.open(Drawer.Layers) }
                   fun locate() {
-                    if (me.lastLocation != null) follow = follow.next
+                    if (fix != null) follow = follow.next
                     else {
                       // No fix yet: the button stays; 「正在定位」 comes with the 状态条.
                       if (me.permission !is LocationPermission.Granted) askLocation()
@@ -1356,7 +1483,7 @@ class MainActivity : ComponentActivity() {
                   LaunchedEffect(waypointWait) {
                     val since = waypointWait ?: return@LaunchedEffect
                     while (true) {
-                      val at = me.freshFix()
+                      val at = me.freshFix(locationOn, locationReenabledAt, System.currentTimeMillis())
                       // A fix that doesn't say how good it is doesn't pass.
                       when (waypointStep(at?.let { it.horizontalAccuracy?.inMeters ?: Double.POSITIVE_INFINITY }, System.currentTimeMillis() - since)) {
                         WaypointStep.Save -> at?.let(::saveWaypointHere)
@@ -1376,117 +1503,147 @@ class MainActivity : ComponentActivity() {
                   val compass: @Composable (Modifier) -> Unit = { modifier ->
                     val camera = state.cameraPosition
                     if (camera.tilt != 0.0 || camera.bearing != 0.0) Compass(
-                      onClick = { if (follow == Follow.Off) moveTo(camera.copy(bearing = 0.0, tilt = 0.0), Motion.CAMERA) else { follow = Follow.On; level = true } },
+                      onClick = { if (liveFollow == Follow.Off) moveTo(camera.copy(bearing = 0.0, tilt = 0.0), Motion.CAMERA) else { follow = Follow.On; level = true } },
                       modifier = modifier,
                     )
                   }
                   // 顶部 (ux-v3 §5.1), top to bottom; what isn't showing leaves no gap. The same recording or not.
-                  Column(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
-                    Column(Modifier.fillMaxWidth().statusBarsPadding().padding(Space.M), verticalArrangement = Arrangement.spacedBy(Space.XS)) {
-                      TopBar(onSearch = { pages.open(Page.Search) }, onLayers = ::openLayers) {
-                        val warn = hereWeather?.let { w -> remember(w, now) { alerts(w, now, now + 12 * 3_600_000L).isNotEmpty() } } == true
-                        WeatherChip(hereWeather, warn, now) { pages.open(Page.Weather(WeatherPlace.Here)) }
-                      }
-                      val syncFailed by CloudSync.failed.collectAsState()
-                      StatusBar(
-                        status(StatusInput(
-                          recording = active,
-                          paused = active && paused,
-                          locationOn = locationOn,
-                          permitted = me.permission !is LocationPermission.NotGranted,
-                          precise = (me.permission as? LocationPermission.Granted)?.accuracy != LocationAccuracyAuthorization.Approximate,
-                          fixAccuracyM = fix?.let { it.horizontalAccuracy?.inMeters ?: 0.0 },
-                          basemap = basemap,
-                          online = online,
-                          downloadPercent = downloadPercent.takeIf { downloading },
-                          syncFailed = syncFailed && syncOn,
-                        )),
-                        onAction = { action ->
-                          when (action) {
-                            StatusAction.OpenLocation -> startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-                            StatusAction.Terrain -> pickBasemap(Basemap.Terrain)
-                            StatusAction.RetrySync -> CloudSync.request(this@MainActivity)
-                          }
-                        },
-                      )
-                      measureFrom?.let { from ->
-                        val to = measureTo
-                        val distance = to?.let { FloatArray(1).also { r -> Location.distanceBetween(from.latitude, from.longitude, it.latitude, it.longitude, r) }[0].toDouble() }
-                        MeasureBanner(distance, onClose = { measureFrom = null; measureTo = null }, Modifier.fillMaxWidth())
+                  Column(
+                    Modifier.align(Alignment.TopCenter).fillMaxWidth().onSizeChanged { size ->
+                      val h = with(density) { size.height.toDp() }
+                      if (h != topOverlayHeight) topOverlayHeight = h
+                    },
+                  ) {
+                    CompositionLocalProvider(LocalDensity provides overlayDensity) {
+                      Column(Modifier.fillMaxWidth().statusBarsPadding().padding(Space.M), verticalArrangement = Arrangement.spacedBy(Space.XS)) {
+                        TopBar(onSearch = { pages.open(Page.Search) }, onLayers = ::openLayers) {
+                          val warn = hereWeather?.let { w -> remember(w, now) { alerts(w, now, now + 12 * 3_600_000L).isNotEmpty() } } == true
+                          WeatherChip(hereWeather, warn, now) { pages.open(Page.Weather(WeatherPlace.Here)) }
+                        }
+                        val syncFailed by CloudSync.failed.collectAsState()
+                        StatusBar(
+                          status(StatusInput(
+                            recording = active,
+                            paused = active && paused,
+                            locationOn = locationOn,
+                            permitted = me.permission !is LocationPermission.NotGranted,
+                            precise = (me.permission as? LocationPermission.Granted)?.accuracy != LocationAccuracyAuthorization.Approximate,
+                            fixAccuracyM = fix?.let { it.horizontalAccuracy?.inMeters ?: 0.0 },
+                            basemap = basemap,
+                            online = online,
+                            downloadPercent = downloadPercent.takeIf { downloading },
+                            syncFailed = syncFailed && syncOn,
+                          )),
+                          onAction = { action ->
+                            when (action) {
+                              StatusAction.OpenLocation -> startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                              StatusAction.Terrain -> pickBasemap(Basemap.Terrain)
+                              StatusAction.RetrySync -> CloudSync.request(this@MainActivity)
+                            }
+                          },
+                        )
+                        measureFrom?.let { from ->
+                          val to = measureTo
+                          val distance = to?.let { FloatArray(1).also { r -> Location.distanceBetween(from.latitude, from.longitude, it.latitude, it.longitude, r) }[0].toDouble() }
+                          MeasureBanner(distance, onClose = { measureFrom = null; measureTo = null }, Modifier.fillMaxWidth())
+                        }
                       }
                     }
                   }
                   // 底部 (ux-v3 §5.1), bottom up: 底栏 (or 轨迹详情's 窄条), the recording's data, 暂停小栏, the 提示条's strip, and the
                   // 圆键列 on the 惯用手 side above it all. A 提示条 never moves 标注; the 暂停小栏 lifts it a strip (§5.4).
-                  Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
-                    Column(Modifier.align(handed).padding(horizontal = Space.M), verticalArrangement = Arrangement.spacedBy(Space.M), horizontalAlignment = handed) {
-                      compass(Modifier)
-                      MapIconButton(R.drawable.add_wght500_24px, stringResource(R.string.zoom_in), { zoom(1.0) })
-                      MapIconButton(R.drawable.remove_wght500_24px, stringResource(R.string.zoom_out), { zoom(-1.0) })
-                      MarkKey(waypointWait != null, ::mark)
-                      LocateButton(follow, onClick = ::locate)
-                    }
-                    Spacer(Modifier.height(HintStrip))
-                    val motion = MaterialTheme.motionScheme
-                    // §3.4: from 暂停's place, scaling up as it fades in; its strip opens on the same spring, so the keys above
-                    // rise with it rather than jump.
-                    AnimatedVisibility(
-                      active && paused,
-                      enter = expandVertically(motion.defaultSpatialSpec(), Alignment.Bottom) + scaleIn(motion.defaultSpatialSpec(), transformOrigin = TransformOrigin(0.5f, 1f)) + fadeIn(motion.defaultEffectsSpec()),
-                      exit = shrinkVertically(motion.defaultSpatialSpec(), Alignment.Bottom) + scaleOut(motion.defaultSpatialSpec(), transformOrigin = TransformOrigin(0.5f, 1f)) + fadeOut(motion.defaultEffectsSpec()),
-                    ) {
-                      PauseBar(
-                        leftHanded,
-                        onResume = { recordingAction("resume"); buzz() },
-                        onEnd = {
-                          // Not stopService: the service carries on for the team. The hold already buzzed.
-                          // Not a point recorded: nothing to keep (C3-28), never 「已保存 · 0 m」.
-                          val empty = recordingLine.all { it.isEmpty() }
-                          startService(Intent(this@MainActivity, RecordingService::class.java).setAction("stop").putExtra(RecordingService.EXTRA_DISCARD, empty))
-                          val id = recording
-                          if (empty || id == null) hint = Hint(getString(R.string.hint_not_saved_no_fix))
-                          else {
-                            // Its back closes it, as after an import (§5.5); its name comes once looked up (§8.3 第 15 条).
-                            drawers = drawers.cameIn(listOf(id), pages)
-                            hint = Hint(getString(R.string.hint_saved, distanceText(live?.distanceM ?: 0.0)))
-                            lifecycleScope.launch { library.nameRecording(id, ::recordingNameFrom) }
-                          }
+                  // 展开数据时先让开顶部与系统栏，再让底部操作占好位置；次级缩放键在空间不够时收起 (§4.2, 04).
+                  val stripShown = (recordingNow != null || reference != null) && detailTrack == null
+                  val pauseShown = active && paused
+                  val peekFull = maxHeight - topOverlayHeight - fullKeysHeight - HintStrip - (if (pauseShown) pauseHeight else 0.dp) - Space.XS
+                  val foldZoom = (stripOpen && stripShown) ||
+                    (detailTrack != null && detailStop == DrawerStop.Peek && fullKeysHeight > 0.dp && peekFull < TrackPeekHeight)
+                  val maxPeek = (maxHeight - topOverlayHeight - keysHeight - HintStrip - (if (pauseShown) pauseHeight else 0.dp) - Space.XS).coerceAtLeast(0.dp)
+                  Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(top = topOverlayHeight)) {
+                    CompositionLocalProvider(LocalDensity provides overlayDensity) {
+                      Column(
+                        Modifier.align(handed).padding(horizontal = Space.M).onSizeChanged { size ->
+                          val h = with(density) { size.height.toDp() }
+                          if (h != keysHeight) keysHeight = h
+                          if (!foldZoom && h != fullKeysHeight) fullKeysHeight = h
                         },
-                        onEndTooShort = { hint = Hint(getString(R.string.hold_to_end)) },
-                        modifier = Modifier.padding(bottom = Space.XS).hintAnchor(),
+                        verticalArrangement = Arrangement.spacedBy(Space.M), horizontalAlignment = handed,
+                      ) {
+                        compass(Modifier)
+                        if (!foldZoom) {
+                          MapIconButton(R.drawable.add_wght500_24px, stringResource(R.string.zoom_in), { zoom(1.0) })
+                          MapIconButton(R.drawable.remove_wght500_24px, stringResource(R.string.zoom_out), { zoom(-1.0) })
+                        }
+                        MarkKey(waypointWait != null, ::mark)
+                        LocateButton(liveFollow, onClick = ::locate)
+                      }
+                      Spacer(Modifier.height(HintStrip))
+                      val motion = MaterialTheme.motionScheme
+                      // §3.4: from 暂停's place, scaling up as it fades in; its strip opens on the same spring, so the keys above
+                      // rise with it rather than jump.
+                      AnimatedVisibility(
+                        active && paused,
+                        enter = expandVertically(motion.defaultSpatialSpec(), Alignment.Bottom) + scaleIn(motion.defaultSpatialSpec(), transformOrigin = TransformOrigin(0.5f, 1f)) + fadeIn(motion.defaultEffectsSpec()),
+                        exit = shrinkVertically(motion.defaultSpatialSpec(), Alignment.Bottom) + scaleOut(motion.defaultSpatialSpec(), transformOrigin = TransformOrigin(0.5f, 1f)) + fadeOut(motion.defaultEffectsSpec()),
+                      ) {
+                        PauseBar(
+                          leftHanded,
+                          onResume = { recordingAction("resume"); buzz() },
+                          onEnd = {
+                            // Not stopService: the service carries on for the team. The hold already buzzed.
+                            // Not a point recorded: nothing to keep (C3-28), never 「已保存 · 0 m」.
+                            val empty = recordingLine.all { it.isEmpty() }
+                            startService(Intent(this@MainActivity, RecordingService::class.java).setAction("stop").putExtra(RecordingService.EXTRA_DISCARD, empty))
+                            val id = recording
+                            if (empty || id == null) hint = Hint(getString(R.string.hint_not_saved_no_fix))
+                            else {
+                              // Its back closes it, as after an import (§5.5); its name comes once looked up (§8.3 第 15 条).
+                              drawers = drawers.cameIn(listOf(id), pages)
+                              hint = Hint(getString(R.string.hint_saved, distanceText(live?.distanceM ?: 0.0)))
+                              lifecycleScope.launch { library.nameRecording(id, ::recordingNameFrom) }
+                            }
+                          },
+                          onEndTooShort = { hint = Hint(getString(R.string.hold_to_end)) },
+                          modifier = Modifier.onSizeChanged { size ->
+                            val h = with(density) { size.height.toDp() }
+                            if (h != pauseHeight) pauseHeight = h
+                          }.padding(bottom = Space.XS).hintAnchor(),
+                        )
+                      }
+                      // §3.3: rising from behind the 底栏 on the expressive spring as recording starts, and back (the only two
+                      // 表现力时刻); with a 参考 it's there before and after, the same strip, coming and going on the standard one.
+                      val stripMotion = if (reference == null) MotionScheme.expressive() else motion
+                      AnimatedVisibility(
+                        stripShown,
+                        modifier = Modifier.weight(1f, fill = false),
+                        enter = expandVertically(stripMotion.defaultSpatialSpec(), Alignment.Bottom) + fadeIn(stripMotion.defaultEffectsSpec()),
+                        exit = shrinkVertically(stripMotion.defaultSpatialSpec(), Alignment.Bottom) + fadeOut(stripMotion.defaultEffectsSpec()),
+                      ) {
+                        DataStrip(
+                          recordingNow, reference, fixAccuracy,
+                          // #139: as 爬升 and 最高海拔, from the recorded points.
+                          altitudeM = recordingLine.lastOrNull()?.lastOrNull()?.ele,
+                          battery = batteryNow,
+                          onOpenReference = { drawers = drawers.open(Drawer.Reference) },
+                          onStopReference = ::stopReference,
+                          onExpandedChange = { stripOpen = it },
+                          modifier = Modifier.padding(horizontal = Space.M, vertical = Space.XS).hintAnchor(),
+                        )
+                      }
+                      // 轨迹详情's 窄条 takes the 底栏's place.
+                      if (detailTrack != null) Spacer(Modifier.height(peekHeight))
+                      else BottomBar(
+                        unread = teamUnread,
+                        update = update != null,
+                        record = recordState,
+                        onTracks = { drawers = drawers.open(Drawer.Tracks(listOf(TrackLayer.List))) },
+                        onTeam = ::openTeam,
+                        // 02: 待恢复 is 继续, same as the 提示条; Checking and Deciding do nothing.
+                        onRecord = { recordActions.primary(recordState) },
+                        onOffline = { pages.open(Page.Offline) },
+                        onSettings = { pages.open(Page.Settings) },
                       )
                     }
-                    // §3.3: rising from behind the 底栏 on the expressive spring as recording starts, and back (the only two
-                    // 表现力时刻); with a 参考 it's there before and after, the same strip, coming and going on the standard one.
-                    val stripMotion = if (reference == null) MotionScheme.expressive() else motion
-                    AnimatedVisibility(
-                      (recordingNow != null || reference != null) && detailTrack == null,
-                      enter = expandVertically(stripMotion.defaultSpatialSpec(), Alignment.Bottom) + fadeIn(stripMotion.defaultEffectsSpec()),
-                      exit = shrinkVertically(stripMotion.defaultSpatialSpec(), Alignment.Bottom) + fadeOut(stripMotion.defaultEffectsSpec()),
-                    ) {
-                      DataStrip(
-                        recordingNow, reference, fixAccuracy,
-                        // #139: as 爬升 and 最高海拔, from the recorded points.
-                        altitudeM = recordingLine.lastOrNull()?.lastOrNull()?.ele,
-                        battery = batteryNow,
-                        onOpenReference = { drawers = drawers.open(Drawer.Reference) },
-                        onStopReference = ::stopReference,
-                        modifier = Modifier.padding(horizontal = Space.M, vertical = Space.XS).hintAnchor(),
-                      )
-                    }
-                    // 轨迹详情's 窄条 takes the 底栏's place.
-                    if (detailTrack != null) Spacer(Modifier.height(peekHeight))
-                    else BottomBar(
-                      unread = teamUnread,
-                      update = update != null,
-                      recording = active && !paused,
-                      onTracks = { drawers = drawers.open(Drawer.Tracks(listOf(TrackLayer.List))) },
-                      onTeam = ::openTeam,
-                      // Paused, it's ▶ again and goes on, as 继续 does.
-                      onStart = { if (!active) record(null) else { recordingAction(if (paused) "resume" else "pause"); buzz() } },
-                      onOffline = { pages.open(Page.Offline) },
-                      onSettings = { pages.open(Page.Settings) },
-                    )
                   }
                   if (drawers.open == Drawer.Me) {
                     // C2-14: 「我的位置」, ［⊕ 标注］［分享坐标］.
@@ -1494,7 +1651,7 @@ class MainActivity : ComponentActivity() {
                       stringResource(R.string.me), null,
                       listOf(
                         stringResource(R.string.mark) to { drawers = drawers.close(Drawer.Me); mark() },
-                        stringResource(R.string.share_coordinate) to { drawers = drawers.close(Drawer.Me); currentFix()?.let { shareCoordinate(it.latitude, it.longitude) } },
+                        stringResource(R.string.share_coordinate) to { drawers = drawers.close(Drawer.Me); fix?.position?.let { shareCoordinate(it.latitude, it.longitude) } },
                       ),
                       Modifier.align(Alignment.BottomCenter),
                     )
@@ -1502,7 +1659,7 @@ class MainActivity : ComponentActivity() {
                   // ux-v2 §4.1: one drawer at a time, the next one opened replacing it (nav/Drawers.kt). Back goes to them once no
                   // 整页 is left over the map (登录 included, a drawer opened by itself under it waiting, #196).
                   BackHandler(enabled = pages.size == 1 && drawers != Drawers()) { drawers = drawers.back() }
-                  LaunchedEffect(detailTrack) { detailSheet = null; detailStop = DrawerStop.Peek }
+                  LaunchedEffect(detailTrack) { detailSheet = null; detailStop = DrawerStop.Peek; stripOpen = false }
                   LaunchedEffect(highlighted) { if (highlighted != null) { delay(2_000); highlighted = null } }
                   // On screen, the 对话 is read as it comes, and its notification goes; without a socket (ended, or no
                   // location) the open 队伍页 is caught up every 10 s.
@@ -1596,6 +1753,7 @@ class MainActivity : ComponentActivity() {
                       },
                       onTap = { if (inDetail) detailStop = if (detailStop == DrawerStop.Peek) DrawerStop.Half else DrawerStop.Peek else trackFull = !trackFull },
                       onPeek = { peekHeight = it },
+                      maxPeekHeight = maxPeek,
                     ) {
                       AnimatedContent(
                         lastPage,
@@ -1686,7 +1844,7 @@ class MainActivity : ComponentActivity() {
                             val requests = detailRequests.orEmpty()
                             val pkg = packages.firstOrNull { it.request in requests }
                             val tooLarge = remember(segments) { corridorTooLarge(segments) }
-                            val download = { downloadPackage(name, request, old = pkg) }
+                            val download: () -> Unit = { downloadPackage(name, request, old = pkg) }
                             // §8.2 第 10 条: a nudge to take the map along, the first 3 times only, until any package is downloaded.
                             // Not over a 提示条 already up (已导入 opens it).
                             LaunchedEffect(id) {
@@ -1713,14 +1871,14 @@ class MainActivity : ComponentActivity() {
                               onReversed = { r -> saveTrackStart(id, detailStart.copy(reversed = r)) },
                               color = if (id == referenceTrack) semantic.reference else overlays[id]?.let { semantic.overlay(it) } ?: MaterialTheme.colorScheme.onSurfaceVariant,
                               here = detailAt,
-                              onHere = { if (me.lastLocation != null) follow = Follow.On },
+                              onHere = { if (fix != null) follow = Follow.On },
                               reference = id == referenceTrack,
                               overlaid = id in overlays,
                               corridor = corridor(pkg, dataVersion, downloadPercent.takeIf { downloadRequest in requests }, tooLarge),
                               imported = d.imported,
                               recording = id == recording,
                               teamTrack = team?.let { isTeamTrack(it, id) } == true,
-                              preTrip = if (id == referenceTrack) preTripFailing else emptySet(),
+                              preTrip = if (id == referenceTrack) preTrip else null,
                               onPreTrip = { pages.open(Page.PreTrip) },
                               onBack = { drawers = drawers.without(shown) },
                               onWeather = { pages.open(Page.Weather(WeatherPlace.Track(id))) },
@@ -1938,7 +2096,7 @@ class MainActivity : ComponentActivity() {
                 SettingsScreen(
                   account != null, nickname, myAvatar,
                   lastSync = remember(syncOn, pulled) { lastSyncText().takeIf { syncOn } },
-                  preTripFailing = preTripFailing,
+                  preTrip = preTrip,
                   leftHanded = leftHanded,
                   onLeftHanded = { leftHanded = it; prefs.edit().putBoolean(PREF_LEFT_HANDED, it).apply() },
                   offTrackM = offTrackM,
@@ -1970,7 +2128,7 @@ class MainActivity : ComponentActivity() {
               // 出发前检查 (§8.3 第 5 条) from 设置 or 轨迹详情: a 整页 drawn as a bottom panel, over whichever is on top (#198).
               entry<Page.PreTrip> {
                 Box(Modifier.fillMaxSize()) {
-                  PreTripSheet(preTripFailing, brandNote(Build.MANUFACTURER), ::fixCheck, ::openAppSettings, { pages.remove(Page.PreTrip) }, Modifier.align(Alignment.BottomCenter))
+                  PreTripSheet(preTrip, brandNote(Build.MANUFACTURER), ::fixCheck, ::openAppSettings, { pages.remove(Page.PreTrip) }, Modifier.align(Alignment.BottomCenter))
                 }
               }
               // 关于、数据来源 over the 我的轨迹 drawer too (#195); 关于 can open over it from the upgrade prompt.
@@ -2095,7 +2253,10 @@ class MainActivity : ComponentActivity() {
           hints.firstOrNull { it.sticky }?.let { ask -> BackHandler { hints = hints - ask } }
           if (hints.any { it.pick }) Crosshair(Modifier.align(Alignment.Center))
           hint?.let { h -> LaunchedEffect(h) { hintMs(h)?.let { delay(it); hint = null } } }
-          HintHost(hint, onClose = { hint = null })
+          val hintDensity = LocalDensity.current
+          CompositionLocalProvider(LocalDensity provides Density(hintDensity.density, hintDensity.fontScale.coerceAtMost(1.3f))) {
+            HintHost(hint, onClose = { hint = null })
+          }
           if (ClientOutdated.prompt.collectAsState().value) {
             UpgradePrompt(onUpgrade = {
               ClientOutdated.prompt.value = false
@@ -2130,19 +2291,30 @@ class MainActivity : ComponentActivity() {
     return withImports(base, importsDir.listFiles().orEmpty().sortedBy { it.name }.mapNotNull(::importOf))
   }
 
-  private fun packages(): List<OfflinePackage> =
-    packagesDir.listFiles().orEmpty().filter { it.isDirectory && !it.name.startsWith(".") }.sortedBy { it.name }.mapNotNull(::readPackage)
+  private fun packages(): List<OfflinePackage> {
+    if (packagesVersion != filesVersion) {
+      cachedPackages = readPackages(packagesDir)
+      packagesVersion = filesVersion
+    }
+    return cachedPackages
+  }
 
   /** 下载附近 (§8.2 第 11 条): about 20 × 20 km around the point, at once; named 「{地名}附近」 (C2-92), [name] if known. */
-  private fun downloadNearby(lat: Double, lon: Double, name: String?) {
+  private fun downloadNearby(lat: Double, lon: Double, name: String?): Boolean {
     val (w, s, e, n) = nearbyBbox(lat, lon)
-    downloadPackage((name ?: String.format(Locale.ROOT, "%.3f, %.3f", lat, lon)) + "附近", bboxRequest(w, s, e, n))
+    return downloadPackage((name ?: String.format(Locale.ROOT, "%.3f, %.3f", lat, lon)) + "附近", bboxRequest(w, s, e, n))
   }
 
   /** Downloads an offline package (§2.3) into packages/; an update replaces [old] once the new one is complete. */
-  private fun downloadPackage(name: String, request: String, old: OfflinePackage? = null) {
-    if (!online) return run { hint = Hint(getString(R.string.reason_offline)) }
-    if (downloading) return run { hint = failHint(R.string.result_wait_download) }
+  private fun downloadPackage(name: String, request: String, old: OfflinePackage? = null): Boolean {
+    if (!online) {
+      hint = Hint(getString(R.string.reason_offline))
+      return false
+    }
+    if (downloading) {
+      hint = failHint(R.string.result_wait_download)
+      return false
+    }
     downloadRequest = request
     downloadName = name
     downloadPercent = 0
@@ -2173,6 +2345,7 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+    return true
   }
 
   /** 「{包名} · 7.5 MB」 with ✕ (C6-63), waiting for it: the outline is on the map while it's up. */
@@ -2285,8 +2458,28 @@ class MainActivity : ComponentActivity() {
       startAfterSwitch = false
       leftForSwitch = false
       readLocationOn()
-      if (locationOn) record(resumeAfterGrant)
-      else hint = Hint(getString(R.string.status_location_off), listOf(getString(R.string.action_open_location) to { record(resumeAfterGrant) }))
+      val resume = resumeAfterGrant
+      if (locationOn) {
+        when {
+          resume != null -> when (val d = recovery) {
+            is Recovery.Deciding -> if (d.resume && d.id == resume) requestStart(resume)
+            is Recovery.Pending -> if (d.id == resume) continueRecovery(resume)
+            else -> {}
+          }
+          recovery is Recovery.Idle -> requestStart(null)
+        }
+      } else {
+        when (val d = recovery) {
+          is Recovery.Deciding -> if (resume != null && d.resume && d.id == resume) {
+            recovery = Recovery.Pending(resume)
+            offerRecoveryHint(resume)
+          }
+          else -> {}
+        }
+        hint = Hint(getString(R.string.status_location_off), listOf(getString(R.string.action_open_location) to {
+          if (resume != null) recordActions.continueRecovery(resume) else recordActions.primary(RecordState.Idle)
+        }))
+      }
     }
     // Put right meanwhile (battery optimisation off in its settings…): its reminder goes, the next comes, numbered anew.
     if (reminderHints.isNotEmpty()) {
@@ -2888,6 +3081,8 @@ class MainActivity : ComponentActivity() {
     outState.putBoolean("startAfterSwitch", startAfterSwitch)
     outState.putBoolean("startAfterGrant", startAfterGrant)
     outState.putLong("resumeAfterGrant", resumeAfterGrant ?: 0L)
+    outState.putLong("unfinishedTrack", unfinishedTrack ?: 0L)
+    outState.putLong("locationReenabledAt", locationReenabledAt ?: -1L)
     outState.putBundle("drawers", encodeToSavedState(Drawers.serializer(), drawers))
     outState.putString("editName", editName)
     outState.putString("editDescription", editDescription)
@@ -2897,12 +3092,18 @@ class MainActivity : ComponentActivity() {
     outState.putString("searchQuery", searchQuery)
   }
 
+  /** 02: a new recording only from Idle; an unfinished track is continued by [continueRecovery]. */
+  private fun record() {
+    if (recovery !is Recovery.Idle || RecordingService.activeTrack.value != null) return
+    requestStart(null)
+  }
+
   /**
-   * Starts recording, or continues unfinished track [resume] in a new segment. The 出发前检查's first two stop it
-   * (§8.3 第 2 条, #142): without precise location the system asks, with location off its settings open (no GMS to ask
-   * in place); done there, it starts by itself.
+   * The 出发前检查's first two stop a start (§8.3 第 2 条, #142): without precise location the system asks, with
+   * location off its settings open (no GMS to ask in place); done there, it starts by itself. [resume] (02) is kept
+   * through both until the service confirms it.
    */
-  private fun record(resume: Long?) {
+  private fun requestStart(resume: Long?) {
     resumeAfterGrant = resume
     if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
       startAfterGrant = true
@@ -2917,62 +3118,163 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun startRecording(resume: Long?) {
-    startForegroundService(Intent(this, RecordingService::class.java).setAction(RecordingService.ACTION_RECORD).apply { if (resume != null) putExtra(RecordingService.EXTRA_TRACK, resume) })
+    try {
+      startForegroundService(Intent(this, RecordingService::class.java).setAction(RecordingService.ACTION_RECORD).apply { if (resume != null) putExtra(RecordingService.EXTRA_TRACK, resume) })
+    } catch (e: Exception) {
+      // 02: a failed start keeps the unfinished track and its choice.
+      if (resume != null) {
+        val d = recovery
+        if (d is Recovery.Deciding && d.resume && d.id == resume) {
+          recovery = Recovery.Pending(resume)
+          offerRecoveryHint(resume)
+        }
+      } else hint = failHint(R.string.result_record_not_started)
+      return
+    }
     if (resume == null) {
       buzz()
       // C3-01: the ▶ turning into ⏸ says it; in a team, that they can see me (C3-02), before the 出发前检查's reminders.
       if (teamSession.state.value.team?.ended == false) hint = Hint(getString(R.string.hint_team_sees_you))
       remind()
     } else {
-      unfinishedTrack = null
       // §8.3 第 18 条: going on after it was cut off, the battery is brought up whatever was skipped.
       if (!getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) showReminders(listOf(Check.Battery))
     }
   }
 
-  /** §8.3 第 18 条: a recording cut off ([id]), its line on the map and a 提示条 waiting: 继续, or 结束 and keep it. */
-  private fun offerRecovery(id: Long) {
-    unfinishedTrack = id
-    hint = Hint(getString(R.string.hint_interrupted), listOf(getString(R.string.resume) to { record(id) }, getString(R.string.end) to { finishUnfinished(id) }), sticky = true)
-  }
-
-  /** 结束 on a recording cut off: kept, ended at its last point and named, at once (no confirming: 删除 and 撤销 are there). */
-  private fun finishUnfinished(id: Long) {
-    unfinishedTrack = null
+  /**
+   * 02/03: only an unfinished track is offered: [id] when restored, else the newest one. One already ended is dropped
+   * without a 中断提示条, and another unfinished track left over is offered instead (04); a stale answer is ignored.
+   */
+  private fun verifyRecovery(id: Long?) {
+    val seen = recovery
     lifecycleScope.launch {
-      val savedM = library.finishRecording(id, ::recordingNameFrom)
-      hint = Hint(savedM?.let { getString(R.string.hint_saved, distanceText(it)) } ?: getString(R.string.hint_not_saved_no_fix))
+      val open = if (id != null && library.isOpen(id)) id else library.openTrack()
+      if (recovery != seen) return@launch
+      if (RecordingService.activeTrack.value != null) {
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+      } else if (open == null) {
+        dismissRecoveryHint()
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+      } else if (seen is Recovery.Pending && open == id) offerRecoveryHint(open)
+      else offerRecovery(open)
     }
   }
 
+  /** 02/03: a restored 继续 still waiting for permission or the switch is kept only while its track is still open. */
+  private fun verifyDeciding(id: Long) {
+    val seen = recovery
+    lifecycleScope.launch {
+      if (library.isOpen(id)) return@launch
+      val next = library.openTrack()
+      if (recovery != seen) return@launch
+      if (RecordingService.activeTrack.value != null || next == null) {
+        dismissRecoveryHint()
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+      } else offerRecovery(next)
+    }
+  }
+
+  /** 02: 继续 from the 主键 or the 提示条; only a Pending decision is accepted. */
+  private fun continueRecovery(id: Long) {
+    val current = recovery
+    if (current !is Recovery.Pending || current.id != id) return
+    val deciding = Recovery.Deciding(id, resume = true)
+    recovery = deciding
+    dismissRecoveryHint()
+    lifecycleScope.launch {
+      // 03: an already ended track is never continued; re-query instead of asking the service for it.
+      if (!library.isOpen(id)) {
+        val next = library.openTrack()
+        if (recovery != deciding) return@launch
+        if (next != null) offerRecovery(next) else {
+          recovery = Recovery.Idle
+          unfinishedTrack = null
+        }
+        return@launch
+      }
+      if (recovery != deciding) return@launch
+      requestStart(id)
+    }
+  }
+
+  /** 02: 结束 on an unfinished track; only a Pending decision is accepted. */
+  private fun endRecovery(id: Long) {
+    val current = recovery
+    if (current !is Recovery.Pending || current.id != id) return
+    val deciding = Recovery.Deciding(id, resume = false)
+    recovery = deciding
+    dismissRecoveryHint()
+    lifecycleScope.launch {
+      val savedM = library.finishRecording(id, ::recordingNameFrom)
+      if (recovery != deciding) return@launch
+      // 04: another historical unfinished track stays offered, never silently adopted by a later new start.
+      val next = library.openTrack()
+      if (recovery != deciding) return@launch
+      val saved = savedM?.let { Hint(getString(R.string.hint_saved, distanceText(it))) } ?: Hint(getString(R.string.hint_not_saved_no_fix))
+      if (next != null) offerRecovery(next) else {
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+      }
+      hint = saved
+    }
+  }
+
+  /** §8.3 第 18 条: a recording cut off ([id]), its line on the map and a 提示条 waiting: 继续, or 结束 and keep it. */
+  private fun offerRecovery(id: Long) {
+    recovery = Recovery.Pending(id)
+    unfinishedTrack = id
+    offerRecoveryHint(id)
+  }
+
+  /** The sticky 中断提示条; both entries call the same decisions (02). */
+  private fun offerRecoveryHint(id: Long) {
+    dismissRecoveryHint()
+    val h = Hint(
+      getString(R.string.hint_interrupted),
+      listOf(
+        getString(R.string.resume) to { recordActions.continueRecovery(id) },
+        getString(R.string.end) to { recordActions.endRecovery(id) },
+      ),
+      sticky = true,
+    )
+    recoveryHint = h
+    hint = h
+  }
+
+  private fun dismissRecoveryHint() {
+    recoveryHint?.let { old -> hints = hints.filter { it !== old } }
+    recoveryHint = null
+  }
+
+  /** 04: the live position the 出发前检查 reads now: the map's fresh fix, else a live service/system fix. */
+  private fun liveHereNow(now: Long = System.currentTimeMillis()): TrackPoint? {
+    val at = currentFix()
+    return liveHere(mapHereFix, at?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }, locationOn, locationReenabledAt, now)
+  }
+
   /** The phone as the 出发前检查 reads it (§8.3 第 1 条), now. */
-  private fun phoneState() = PhoneState(
+  private fun phoneState(here: TrackPoint? = liveHereNow()) = PhoneState(
     precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED,
     locationOn = LocationManagerCompat.isLocationEnabled(getSystemService(LocationManager::class.java)),
     notifications = NotificationManagerCompat.from(this).areNotificationsEnabled(),
     batteryUnrestricted = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName),
-    offlineCovered = !online || offlineCovered(),
+    offline = offlineStatus(
+      online = online,
+      hasReference = referenceTrack != null,
+      reference = referenceDetail?.takeIf { it.id == referenceTrack }?.segments,
+      here = here,
+      packages = packages().filter { it.dir !in trashedFiles }.map { it.request },
+    ),
   )
-
-  /**
-   * The 参考轨迹 (some 50 points along it), or without one where I am, is in the offline packages; not knowing
-   * where I am, it is.
-   */
-  // ponytail: reads every package's meta on the main thread; fine for a few, cache by filesVersion if not.
-  private fun offlineCovered(): Boolean {
-    val requests = packages().map { it.request }
-    referenceTrack?.let {
-      val points = referenceDetail?.segments.orEmpty().flatten()
-      val step = maxOf(1, points.size / 50)
-      return points.filterIndexed { i, _ -> i % step == 0 || i == points.lastIndex }.all { covered(it.lat, it.lon, requests) }
-    }
-    val at = currentFix() ?: return true
-    return covered(at.latitude, at.longitude, requests)
-  }
 
   /** Puts [c] right (C6-16): the system's own dialog or settings, or the download. */
   private fun fixCheck(c: Check) {
-    prefs.edit().remove(PREF_SKIPS + c.name).apply()
+    // 01: offline skips start over only when a download actually started or it's covered (in downloadForTrip).
+    if (c != Check.Offline) prefs.edit().remove(PREF_SKIPS + c.name).apply()
     fixAsked = c == Check.Precise || c == Check.Notifications
     when (c) {
       Check.Precise -> askPermissions.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
@@ -2991,9 +3293,22 @@ class MainActivity : ComponentActivity() {
   /** The 离线地图 the 出发前检查 asks for: along the 参考轨迹, else around where I am. */
   private fun downloadForTrip() {
     if (!online) return run { hint = Hint(getString(R.string.reason_offline)) }
-    referenceDetail?.let { return downloadPackage(it.name, trackRequest(it.segments)) }
-    val at = currentFix() ?: return run { hint = failHint(R.string.result_download_failed, R.string.reason_weak_fix) }
-    downloadNearby(at.latitude, at.longitude, null)
+    val here = liveHereNow()
+    when (val offline = phoneState(here).offline) {
+      is OfflineStatus.Uncovered -> when (offline.target) {
+        OfflineTarget.Track -> {
+          val d = referenceDetail
+          if (d == null || d.segments.flatten().isEmpty()) return run { hint = Hint(getString(R.string.check_offline_unknown)) }
+          if (downloadPackage(d.name, trackRequest(d.segments))) prefs.edit().remove(PREF_SKIPS + Check.Offline.name).apply()
+        }
+        OfflineTarget.Nearby -> {
+          val at = here ?: return run { hint = failHint(R.string.result_download_failed, R.string.reason_weak_fix) }
+          if (downloadNearby(at.lat, at.lon, null)) prefs.edit().remove(PREF_SKIPS + Check.Offline.name).apply()
+        }
+      }
+      OfflineStatus.Unknown -> hint = Hint(getString(R.string.check_offline_unknown))
+      OfflineStatus.Covered -> prefs.edit().remove(PREF_SKIPS + Check.Offline.name).apply()
+    }
   }
 
   private fun openNotificationSettings() = startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
@@ -3003,10 +3318,14 @@ class MainActivity : ComponentActivity() {
    * answer, 「1/3」 on each. 跳过 counts; skipped [SKIPS_ENOUGH] times in a row, it isn't brought up on starting again.
    */
   private fun remind() {
-    val failing = failing(phoneState())
-    // 「连跳」: right since, the count starts over.
-    prefs.edit().apply { for (c in Check.entries) if (c !in failing) remove(PREF_SKIPS + c.name) }.apply()
-    showReminders(reminders(failing, { prefs.getInt(PREF_SKIPS + it.name, 0) }, online))
+    val state = phoneState()
+    val failing = failing(state)
+    // 「连跳」: right since, the count starts over; unknown or offline keeps it (01).
+    val kept = keptSkips(failing, Check.entries.associateWith { prefs.getInt(PREF_SKIPS + it.name, 0) })
+    prefs.edit().apply { for (c in Check.entries) if (c !in kept) remove(PREF_SKIPS + c.name) }.apply()
+    // 01: without a known target (no reference and no live fix) there's nothing to download.
+    val due = if (state.offline is OfflineStatus.Unknown) failing - Check.Offline else failing
+    showReminders(reminders(due, { kept[it] ?: 0 }, online))
   }
 
   /** [due] as the reminders up, in place of any still waiting from before; answered, each leaves the set. */
@@ -3045,6 +3364,14 @@ class MainActivity : ComponentActivity() {
     }
   }
 }
+
+/**
+ * 04: the live position the 出发前检查 reads at [nowMs]: the map's measurement if it's live, else [current] if it is.
+ * Same 30 s, location-on and re-enabling rule as [liveFix].
+ */
+internal fun liveHere(map: TrackPoint?, current: TrackPoint?, locationOn: Boolean, reenabledAt: Long?, nowMs: Long): TrackPoint? =
+  liveFix(map, locationOn, reenabledAt, map?.timeMs, nowMs)
+    ?: liveFix(current, locationOn, reenabledAt, current?.timeMs, nowMs)
 
 /** What 轨迹详情's ⋮ opens over it (§8.2 第 8 条). */
 enum class DetailSheet { Rename, Datum, Public, Export, Trim, Merge, MergeName }

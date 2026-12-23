@@ -30,6 +30,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.starsdom.trail.R
@@ -61,16 +62,17 @@ fun MarkKey(waiting: Boolean, onClick: () -> Unit) = MapIconButton(onClick) { Ma
 
 /**
  * 底栏 (§5.2): 我的轨迹 / 队伍 / 开始 / 离线地图 / 设置, recording or not. 队伍 has a dot when [unread], no count
- * (C1-09); 设置 one when there's an [update] (§2.13). [recording], 开始 is 暂停 ([onStart] does either).
+ * (C1-09); 设置 one when there's an [update] (§2.13). [record] drives the 主键 through all its states ([RecordState]);
+ * [onRecord] is [RecordActions.primary].
  */
 @Composable
 fun BottomBar(
   unread: Boolean,
   update: Boolean,
-  recording: Boolean,
+  record: RecordState,
   onTracks: () -> Unit,
   onTeam: () -> Unit,
-  onStart: () -> Unit,
+  onRecord: () -> Unit,
   onOffline: () -> Unit,
   onSettings: () -> Unit,
 ) {
@@ -78,25 +80,72 @@ fun BottomBar(
     Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(vertical = Space.XXS), verticalAlignment = Alignment.CenterVertically) {
       BarItem(R.drawable.route_wght500_24px, stringResource(R.string.bar_tracks), onClick = onTracks)
       BarItem(R.drawable.group_wght500_24px, stringResource(R.string.bar_team), dotLabel = stringResource(R.string.bar_team_unread).takeIf { unread }, onClick = onTeam)
-      Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { StartKey(recording, onStart) }
+      Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { StartKey(record, onRecord) }
       BarItem(R.drawable.download_for_offline_wght500_24px, stringResource(R.string.bar_offline), onClick = onOffline)
       BarItem(R.drawable.settings_wght500_24px, stringResource(R.string.bar_settings), dotLabel = stringResource(R.string.bar_settings_update).takeIf { update }, onClick = onSettings)
     }
   }
 }
 
+/** 主键与中断提示条共用的记录状态 (02); 03 lays out each state, 05 sets 暂停's wording. */
+sealed interface RecordState {
+  /** Cold start: looking for an unfinished track; a new recording waits. */
+  data object Checking : RecordState
+  /** Nothing recording, nothing to recover. */
+  data object Idle : RecordState
+  /** Unfinished track [trackId] waiting for 继续 or 结束. */
+  data class Recovery(val trackId: Long) : RecordState
+  /** A 继续 or 结束 decision is being carried out; another input is ignored. */
+  data object Deciding : RecordState
+  /** Recording [trackId]. */
+  data class Recording(val trackId: Long) : RecordState
+  /** [trackId] recording, paused. */
+  data class Paused(val trackId: Long) : RecordState
+}
+
+/** The actions the 底栏主键 and the 中断提示条 share (02): both decide the same track. */
+class RecordActions(
+  private val startNew: () -> Unit,
+  private val pause: () -> Unit,
+  private val resumePaused: () -> Unit,
+  private val continueTrack: (Long) -> Unit,
+  private val endTrack: (Long) -> Unit,
+) {
+  /** 主键: 待恢复 is 继续, same as the 提示条; 检查中 and 处理决定中 do nothing. */
+  fun primary(state: RecordState) = when (state) {
+    RecordState.Checking, RecordState.Deciding -> Unit
+    RecordState.Idle -> startNew()
+    is RecordState.Recording -> pause()
+    is RecordState.Paused -> resumePaused()
+    is RecordState.Recovery -> continueRecovery(state.trackId)
+  }
+
+  fun continueRecovery(trackId: Long) = continueTrack(trackId)
+
+  fun endRecovery(trackId: Long) = endTrack(trackId)
+}
+
 /**
- * ▶, or ⏸ while [recording]: the change is one of the two 表现力时刻 (§3.3), the circle squaring off on the
+ * ▶, or ⏸ while recording: the change is one of the two 表现力时刻 (§3.3), the circle squaring off on the
  * expressive spring as the icon crosses over. With 移除动画 on it just swaps.
  */
 @Composable
-private fun StartKey(recording: Boolean, onClick: () -> Unit) {
+private fun StartKey(state: RecordState, onClick: () -> Unit) {
+  val recording = state is RecordState.Recording
   val motion = MotionScheme.expressive()
   val corner by animateDpAsState(if (recording) 20.dp else 32.dp, motion.defaultSpatialSpec())
   val shape = RoundedCornerShape(corner)
-  val label = stringResource(if (recording) R.string.pause_recording else R.string.start_recording)
+  val label = stringResource(
+    when (state) {
+      is RecordState.Recording -> R.string.pause_recording
+      is RecordState.Paused -> R.string.resume_recording
+      is RecordState.Recovery, RecordState.Deciding -> R.string.resume
+      RecordState.Idle, RecordState.Checking -> R.string.start_recording
+    }
+  )
+  val enabled = state != RecordState.Checking && state != RecordState.Deciding
   Box(
-    Modifier.size(64.dp).background(MaterialTheme.colorScheme.primary, shape).clip(shape).clickable(onClickLabel = label, onClick = onClick)
+    Modifier.size(64.dp).background(MaterialTheme.colorScheme.primary, shape).clip(shape).clickable(enabled = enabled, onClickLabel = label, onClick = onClick)
       .semantics { contentDescription = label },
     contentAlignment = Alignment.Center,
   ) {
@@ -127,12 +176,17 @@ private fun RowScope.BarItem(@DrawableRes icon: Int, label: String, dotLabel: St
  */
 @Composable
 fun PauseBar(leftHanded: Boolean, onResume: () -> Unit, onEnd: () -> Unit, onEndTooShort: () -> Unit, modifier: Modifier = Modifier) {
+  val resumeLabel = stringResource(R.string.resume)
   val keys: List<@Composable RowScope.() -> Unit> = listOf(
     {
       Surface(Modifier.weight(1f).heightIn(min = 56.dp), CircleShape, MaterialTheme.colorScheme.primary) {
-        Row(Modifier.clickable(onClick = onResume), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+        Row(
+          Modifier.clickable(onClick = onResume)
+            .clearAndSetSemantics { contentDescription = resumeLabel; onClick(label = resumeLabel) { onResume(); true } },
+          horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
+        ) {
           Icon(R.drawable.play_arrow_wght600fill1_24px, null)
-          Text(stringResource(R.string.resume), Modifier.padding(start = Space.XS), style = MaterialTheme.typography.labelLarge)
+          Text(resumeLabel, Modifier.padding(start = Space.XS), style = MaterialTheme.typography.labelLarge)
         }
       }
     },

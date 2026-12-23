@@ -79,6 +79,9 @@ class TrackLibrary(
   /** A recording never ended: its recording was killed, or is running now. */
   suspend fun openTrack(): Long? = withContext(io) { db.openTrack() }
 
+  /** Whether track [id] is still unfinished and may be recovered (02). */
+  suspend fun isOpen(id: Long): Boolean = withContext(io) { db.isOpen(id) }
+
   /** Names recording [id] (§8.3 第 15 条) by [name] of its first point, worked out off the main thread; no points, no name. */
   suspend fun nameRecording(id: Long, name: (TrackPoint) -> String) {
     val start = withContext(io) { db.segments(id).flatten().firstOrNull() } ?: return
@@ -92,9 +95,9 @@ class TrackLibrary(
    */
   suspend fun finishRecording(id: Long, name: (TrackPoint) -> String): Double? {
     val segments = withContext(io) { db.segments(id) }
-    if (segments.all { it.isEmpty() }) return null.also { write { discardTrack(id) } }
-    write { endAtLastPoint(id) }
-    nameRecording(id, name)
+    if (segments.all { it.isEmpty() }) return null.also { write { if (isOpen(id)) discardTrack(id) } }
+    // Already ended (a finish cut short): keep its end and saved name as they are.
+    if (write { endAtLastPoint(id) }) nameRecording(id, name)
     return trackStats(segments).distanceM
   }
 

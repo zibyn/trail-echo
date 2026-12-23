@@ -56,6 +56,7 @@
   <string name="bar_settings">设置</string>
   <string name="start_recording">开始记录</string>
   <string name="pause_recording">暂停记录</string>
+  <string name="resume_recording">继续记录</string>
   <string name="resume">继续</string>
   <string name="hold_to_end">按住结束</string>
   <string name="end_recording">结束记录</string>
@@ -123,6 +124,7 @@
   <string name="speech_seconds">%d 秒</string>
   <string name="stop_reference">取消参考</string>
   <string name="cell_more">更多数据</string>
+  <string name="cell_collapse">收起数据</string>
   <string name="hint_reference_stopped">已取消参考</string>
   <string name="cell_reference">参考轨迹</string>
 
@@ -167,6 +169,7 @@
   <string name="result_import_not_done">导入没成功</string>
   <string name="result_add_failed">添加失败</string>
   <string name="result_save_not_done">保存没成功</string>
+  <string name="result_record_not_started">开始记录没成功</string>
   <string name="result_not_sent">没发出</string>
   <string name="result_position_not_sent">位置没发出</string>
   <string name="result_start_not_sent">起点没发出</string>
@@ -287,6 +290,10 @@
   <string name="remind_battery">🔋 锁屏后可能停止记录 %1$d/%2$d</string>
   <string name="remind_offline">🗺 这里还没离线地图 %1$d/%2$d</string>
   <string name="remind_notifications">通知关着 · 收不到偏离提醒 %1$d/%2$d</string>
+  <string name="check_offline_track">沿线无离线地图</string>
+  <string name="check_offline_nearby">附近无离线地图</string>
+  <string name="check_offline_need_network">%1$s · 联网后下载</string>
+  <string name="check_offline_unknown">暂无法确认</string>
   <!-- 离线地图 (⑥ C6-56…63) -->
   <string name="offline_summary">共 %1$s · 手机剩余 %2$s</string>
   <string name="offline_empty">长按地图就能下载附近</string>
