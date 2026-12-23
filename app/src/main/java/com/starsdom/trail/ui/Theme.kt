@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.ProgressIndicatorDefaults
@@ -110,6 +111,46 @@ fun Semantic.overlay(n: Int) = overlays[n % overlays.size]
 
 val semantic: Semantic
   @Composable @ReadOnlyComposable get() = if (isSystemInDarkTheme()) DarkSemantic else LightSemantic
+
+/** A text colour as drawn over the surface behind it: [fg] already carried onto [bg] (no alpha left). */
+data class Ink(val fg: Color, val bg: Color)
+
+/**
+ * 05: the 数据窄条 and 上拉面板 text over the real surface behind it: normal and dimmed (paused / weak fix) values
+ * and 12 sp labels, the paused status label, and the warning / alert surfaces.
+ */
+class StripInk(private val c: ColorScheme, private val s: Semantic) {
+  private val surface = c.surfaceContainer
+  private val data = Ink(c.onSurface, surface)
+  private val label = Ink(blend(c.onSurface, 0.8f, surface), surface)
+  private val dimData = Ink(c.onSurfaceVariant, surface)
+  private val dimLabel = Ink(blend(c.onSurfaceVariant, 0.85f, surface), surface)
+  private val pausedLabel = Ink(c.primary, surface)
+  private val warnInk = Ink(s.warn, surface)
+  private val alertInk = Ink(s.stroke, s.warn)
+
+  fun value(dim: Boolean, warn: Boolean = false, alert: Boolean = false): Ink = when {
+    alert -> alertInk
+    warn -> warnInk
+    dim -> dimData
+    else -> data
+  }
+
+  fun textLabel(dim: Boolean, warn: Boolean = false, alert: Boolean = false, paused: Boolean = false): Ink = when {
+    alert -> alertInk
+    warn -> warnInk
+    paused -> pausedLabel
+    dim -> dimLabel
+    else -> label
+  }
+}
+
+private fun blend(fg: Color, alpha: Float, bg: Color) = Color(
+  red = fg.red * alpha + bg.red * (1 - alpha),
+  green = fg.green * alpha + bg.green * (1 - alpha),
+  blue = fg.blue * alpha + bg.blue * (1 - alpha),
+  alpha = 1f,
+)
 
 /** §2.5: six sizes (36 / 24 / 20 / 16 / 14 / 12 sp), the system font, tabular digits everywhere. */
 private fun style(size: Int, weight: FontWeight = FontWeight.Normal) =

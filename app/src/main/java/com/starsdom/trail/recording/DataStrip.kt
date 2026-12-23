@@ -18,7 +18,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -60,6 +59,7 @@ import com.starsdom.trail.track.poorFix
 import com.starsdom.trail.ui.Floating
 import com.starsdom.trail.ui.Icon
 import com.starsdom.trail.ui.Space
+import com.starsdom.trail.ui.StripInk
 import com.starsdom.trail.ui.semantic
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -299,7 +299,7 @@ fun DataStrip(
     StripSurface(s.alert, shape, modifier) {
       Column {
         if (open && stats != null) Panel(
-          panel(stats, altitudeM, battery, ref, fixAccuracyM != null), s.dim, ref != null, onStopReference,
+          panel(stats, altitudeM, battery, ref, fixAccuracyM != null), s.dim, s.alert, ref != null, onStopReference,
           Modifier.weight(1f, fill = false).nestedScroll(panelScroll),
         )
         Row(
@@ -328,6 +328,7 @@ fun DataStrip(
               s.cells, s.dim,
               Modifier.weight(1f).heightIn(min = 56.dp).clickable(onClick = toggle).padding(horizontal = Space.M, vertical = Space.XS)
                 .clearAndSetSemantics { contentDescription = speech; onClick(label) { toggle(); true } },
+              alert = s.alert,
             )
             if (s.closable) Box(Modifier.size(56.dp).clickable(onClick = onStopReference), contentAlignment = Alignment.Center) { Icon(R.drawable.close_wght500_24px, stringResource(R.string.stop_reference)) }
           }
@@ -362,8 +363,8 @@ private fun columnWidths(widths: List<Int>, perRow: Int) = List(perRow) { j -> w
  * equal columns when they fit. Centred in a taller [modifier] (the 窄条's 56 dp).
  */
 @Composable
-internal fun CellRow(cells: List<Cell>, dim: Boolean, modifier: Modifier = Modifier, columns: Int = cells.size) =
-  Layout({ for (c in cells) CellText(stringResource(c.label), shown(c), dim, Modifier, c.warn) }, modifier) { ms, cs ->
+internal fun CellRow(cells: List<Cell>, dim: Boolean, modifier: Modifier = Modifier, columns: Int = cells.size, alert: Boolean = false) =
+  Layout({ for (c in cells) CellText(stringResource(c.label), shown(c), dim, Modifier, c.warn, paused = c.label == R.string.cell_paused, alert = alert) }, modifier) { ms, cs ->
     val gap = Space.M.roundToPx()
     val widths = ms.map { it.maxIntrinsicWidth(Constraints.Infinity) }
     val p = cellsPerRow(widths, columns, cs.maxWidth, gap).coerceAtLeast(1)
@@ -389,21 +390,21 @@ internal fun CellRow(cells: List<Cell>, dim: Boolean, modifier: Modifier = Modif
 
 /** A cell: its value big, units small (#193), its label under it; long ones wrap rather than get cut (§4.3). */
 @Composable
-internal fun CellText(label: String, value: String, dim: Boolean, modifier: Modifier, warn: Boolean = false) = Column(modifier) {
-  val color = (if (warn) semantic.warn else LocalContentColor.current).let { if (dim) it.copy(alpha = 0.5f) else it }
+internal fun CellText(label: String, value: String, dim: Boolean, modifier: Modifier, warn: Boolean = false, paused: Boolean = false, alert: Boolean = false) = Column(modifier) {
+  val ink = StripInk(MaterialTheme.colorScheme, semantic)
   val small = SpanStyle(fontSize = MaterialTheme.typography.titleSmall.fontSize)
   val text = buildAnnotatedString { append(value); for (r in unitRuns(value)) addStyle(small, r.first, r.last + 1) }
-  Text(text, color = color, style = MaterialTheme.typography.headlineSmall)
-  Text(label, color = color.copy(alpha = color.alpha * 0.8f), style = MaterialTheme.typography.labelMedium)
+  Text(text, color = ink.value(dim, warn, alert).fg, style = MaterialTheme.typography.headlineSmall)
+  Text(label, color = ink.textLabel(dim, warn, alert, paused).fg, style = MaterialTheme.typography.labelMedium)
 }
 
 /** The 上拉面板: three columns, then ［取消参考］ with a 参考 (C3-12), scrolling inside its bounded height. */
 @Composable
-private fun Panel(cells: List<Cell>, dim: Boolean, reference: Boolean, onStopReference: () -> Unit, modifier: Modifier = Modifier) =
+private fun Panel(cells: List<Cell>, dim: Boolean, alert: Boolean, reference: Boolean, onStopReference: () -> Unit, modifier: Modifier = Modifier) =
   Column(modifier.verticalScroll(rememberScrollState()).padding(start = Space.L, end = Space.L, top = Space.L, bottom = Space.M), verticalArrangement = Arrangement.spacedBy(Space.M)) {
     for (row in cells.chunked(3)) {
       val speech = spokenRow(row)
-      CellRow(row, dim, Modifier.clearAndSetSemantics { contentDescription = speech }, columns = 3)
+      CellRow(row, dim, Modifier.clearAndSetSemantics { contentDescription = speech }, columns = 3, alert = alert)
     }
     if (reference) Text(
       stringResource(R.string.stop_reference),

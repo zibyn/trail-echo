@@ -30,6 +30,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.starsdom.trail.R
@@ -137,8 +138,9 @@ private fun StartKey(state: RecordState, onClick: () -> Unit) {
   val label = stringResource(
     when (state) {
       is RecordState.Recording -> R.string.pause_recording
+      is RecordState.Paused -> R.string.resume_recording
       is RecordState.Recovery, RecordState.Deciding -> R.string.resume
-      else -> R.string.start_recording
+      RecordState.Idle, RecordState.Checking -> R.string.start_recording
     }
   )
   val enabled = state != RecordState.Checking && state != RecordState.Deciding
@@ -174,12 +176,17 @@ private fun RowScope.BarItem(@DrawableRes icon: Int, label: String, dotLabel: St
  */
 @Composable
 fun PauseBar(leftHanded: Boolean, onResume: () -> Unit, onEnd: () -> Unit, onEndTooShort: () -> Unit, modifier: Modifier = Modifier) {
+  val resumeLabel = stringResource(R.string.resume)
   val keys: List<@Composable RowScope.() -> Unit> = listOf(
     {
       Surface(Modifier.weight(1f).heightIn(min = 56.dp), CircleShape, MaterialTheme.colorScheme.primary) {
-        Row(Modifier.clickable(onClick = onResume), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+        Row(
+          Modifier.clickable(onClick = onResume)
+            .clearAndSetSemantics { contentDescription = resumeLabel; onClick(label = resumeLabel) { onResume(); true } },
+          horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
+        ) {
           Icon(R.drawable.play_arrow_wght600fill1_24px, null)
-          Text(stringResource(R.string.resume), Modifier.padding(start = Space.XS), style = MaterialTheme.typography.labelLarge)
+          Text(resumeLabel, Modifier.padding(start = Space.XS), style = MaterialTheme.typography.labelLarge)
         }
       }
     },

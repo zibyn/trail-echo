@@ -128,6 +128,19 @@ class DataStripTest {
     assertEquals(R.string.cell_paused to "0:05:32", s.texts()[1])
   }
 
+  // 05: 暂停时长读屏可识别，变淡仍靠文字区分暂停与弱信号；记录用时停住，上拉面板保留停住的用时.
+  @Test fun pausedSpeaksItsDurationWhileWeakFixKeepsRecordingTime() {
+    val (stats, pausedMs) = liveStats(walked, lastPointMs = 3_932_000, since = 3_000_000, pausedAt = 3_932_000, now = 4_264_400)
+    val s = strip(stats, pausedMs, null, 5.0)!!
+    assertTrue(s.dim)
+    assertEquals(R.string.cell_paused to "0:05:32", s.texts()[1])
+    assertEquals(Speech.Duration(332_400), s.cells[1].speech)
+    assertEquals(R.string.cell_time to "1:05:32", panel(stats, null, null, null)[1].let { it.label to it.value })
+    val weak = strip(walked, null, null, POOR_FIX_M + 1)!!
+    assertTrue(weak.dim)
+    assertEquals(R.string.cell_time to "1:05:32", weak.texts()[1])
+  }
+
   @Test fun panelHasNineAndTheReferenceThree() {
     val cells = panel(walked, altitudeM = 1820.4, battery = 85, ref = null)
     assertEquals(
