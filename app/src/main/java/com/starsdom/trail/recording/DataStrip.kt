@@ -172,12 +172,16 @@ fun strip(recording: TrackStats?, pausedMs: Long?, ref: Reference?, fixAccuracyM
 /**
  * The 上拉面板 (three columns): the recording's nine, then with a 参考轨迹 its 沿轨 / 剩余 / 剩余爬升. [altitudeM]
  * from the last recorded point, as 爬升 and 最高海拔 are (#139). Under 100 m a pace or speed would be noise.
- * Without a live fix ([fixAvailable] false, 04) the reference figures are 「—」.
+ * Without a live fix ([fixAvailable] false, 04) the reference figures are 「—」. While paused ([pausedMs] non-null,
+ * 05) 用时 stays (stopped) and 已暂停 shows how long.
  */
-fun panel(recording: TrackStats, altitudeM: Double?, battery: Int?, ref: Reference?, fixAvailable: Boolean = true): List<Cell> {
+fun panel(recording: TrackStats, altitudeM: Double?, battery: Int?, ref: Reference?, fixAvailable: Boolean = true, pausedMs: Long? = null): List<Cell> {
   val moved = recording.distanceM >= 100 && recording.durationMs > 0
   val shownRef = if (fixAvailable) ref else ref?.copy(at = null)
-  return walkedCells(recording, null) + listOf(
+  val walked = walkedCells(recording, null).toMutableList().also {
+    if (pausedMs != null) it.add(2, timeCell(R.string.cell_paused, pausedMs))
+  }
+  return walked + listOf(
     heightCell(R.string.cell_descent, "↓", recording.descentM),
     altitudeM?.let { heightCell(R.string.cell_altitude, "", it) } ?: Cell(R.string.cell_altitude, DASH),
     recording.profile.maxOfOrNull { it.second }?.let { heightCell(R.string.cell_max_altitude, "", it) } ?: Cell(R.string.cell_max_altitude, DASH),
@@ -299,7 +303,7 @@ fun DataStrip(
     StripSurface(s.alert, shape, modifier) {
       Column {
         if (open && stats != null) Panel(
-          panel(stats, altitudeM, battery, ref, fixAccuracyM != null), s.dim, s.alert, ref != null, onStopReference,
+          panel(stats, altitudeM, battery, ref, fixAccuracyM != null, pausedMs), s.dim, s.alert, ref != null, onStopReference,
           Modifier.weight(1f, fill = false).nestedScroll(panelScroll),
         )
         Row(
