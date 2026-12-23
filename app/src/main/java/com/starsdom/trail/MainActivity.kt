@@ -496,6 +496,11 @@ class MainActivity : ComponentActivity() {
   private var locationOn by mutableStateOf(true)
   /** Wall clock ms when system location was last turned back on; a fix measured before then isn't live. */
   private var locationReenabledAt by mutableStateOf<Long?>(null)
+  /** 04: the map's last live fix, for the 出发前检查 read outside composition (remind, download, onResume). */
+  private var mapHereFix: TrackPoint? = null
+  /** Completed packages cache, read again only when [filesVersion] changes: 出发前检查 runs on every fix. */
+  private var packagesVersion = -1
+  private var cachedPackages: List<OfflinePackage> = emptyList()
   private val locationSwitch = object : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) = readLocationOn()
   }
@@ -541,7 +546,7 @@ class MainActivity : ComponentActivity() {
   private var recoveryHint: Hint? = null
   private val recordActions by lazy {
     RecordActions(
-      startNew = { record(null) },
+      startNew = { record() },
       pause = { recordingAction("pause"); buzz() },
       resumePaused = { recordingAction("resume"); buzz() },
       continueTrack = ::continueRecovery,
@@ -953,12 +958,11 @@ class MainActivity : ComponentActivity() {
       // 出发前检查 as the phone is now: read again on coming back (from a system dialog or settings) and as things change.
       // Only while something shows it: reading it isn't free. A new fix, package or loaded 参考轨迹 updates it in place.
       val preTripShown = Page.PreTrip in pages || Page.Settings in pages || detailTrack != null && detailTrack == referenceTrack
-      val mapFix = fix?.position
-      val preTripHere = remember(mapFix, resumes, locationOn, locationReenabledAt) {
-        mapFix?.let { TrackPoint(0, it.latitude, it.longitude, null) }
-          ?: currentFix()?.let { loc ->
-            liveFix(loc, locationOn, locationReenabledAt, loc.time, System.currentTimeMillis())?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }
-          }
+      val mapFix = fix?.let { TrackPoint(it.measuredAt.toEpochMilliseconds(), it.position.latitude, it.position.longitude, null) }
+      SideEffect { mapHereFix = mapFix }
+      val preTripHere = remember(mapFix, now, resumes, locationOn, locationReenabledAt) {
+        val current = currentFix()?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }
+        liveHere(mapFix, current, locationOn, locationReenabledAt, System.currentTimeMillis())
       }
       val preTrip = remember(preTripShown, resumes, locationOn, filesVersion, trashedFiles, referenceTrack, referenceDetail, online, preTripHere) {
         if (preTripShown) preTrip(phoneState(preTripHere)) else PreTripResult(emptySet(), OfflineStatus.Unknown)
@@ -1847,7 +1851,7 @@ class MainActivity : ComponentActivity() {
                             val requests = detailRequests.orEmpty()
                             val pkg = packages.firstOrNull { it.request in requests }
                             val tooLarge = remember(segments) { corridorTooLarge(segments) }
-                            val download = { downloadPackage(name, request, old = pkg) }
+                            val download: () -> Unit = { downloadPackage(name, request, old = pkg) }
                             // §8.2 第 10 条: a nudge to take the map along, the first 3 times only, until any package is downloaded.
                             // Not over a 提示条 already up (已导入 opens it).
                             LaunchedEffect(id) {
@@ -2294,18 +2298,30 @@ class MainActivity : ComponentActivity() {
     return withImports(base, importsDir.listFiles().orEmpty().sortedBy { it.name }.mapNotNull(::importOf))
   }
 
-  private fun packages(): List<OfflinePackage> = readPackages(packagesDir)
+  private fun packages(): List<OfflinePackage> {
+    if (packagesVersion != filesVersion) {
+      cachedPackages = readPackages(packagesDir)
+      packagesVersion = filesVersion
+    }
+    return cachedPackages
+  }
 
   /** 下载附近 (§8.2 第 11 条): about 20 × 20 km around the point, at once; named 「{地名}附近」 (C2-92), [name] if known. */
-  private fun downloadNearby(lat: Double, lon: Double, name: String?) {
+  private fun downloadNearby(lat: Double, lon: Double, name: String?): Boolean {
     val (w, s, e, n) = nearbyBbox(lat, lon)
-    downloadPackage((name ?: String.format(Locale.ROOT, "%.3f, %.3f", lat, lon)) + "附近", bboxRequest(w, s, e, n))
+    return downloadPackage((name ?: String.format(Locale.ROOT, "%.3f, %.3f", lat, lon)) + "附近", bboxRequest(w, s, e, n))
   }
 
   /** Downloads an offline package (§2.3) into packages/; an update replaces [old] once the new one is complete. */
-  private fun downloadPackage(name: String, request: String, old: OfflinePackage? = null) {
-    if (!online) return run { hint = Hint(getString(R.string.reason_offline)) }
-    if (downloading) return run { hint = failHint(R.string.result_wait_download) }
+  private fun downloadPackage(name: String, request: String, old: OfflinePackage? = null): Boolean {
+    if (!online) {
+      hint = Hint(getString(R.string.reason_offline))
+      return false
+    }
+    if (downloading) {
+      hint = failHint(R.string.result_wait_download)
+      return false
+    }
     downloadRequest = request
     downloadName = name
     downloadPercent = 0
@@ -2336,6 +2352,7 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+    return true
   }
 
   /** 「{包名} · 7.5 MB」 with ✕ (C6-63), waiting for it: the outline is on the map while it's up. */
@@ -3083,8 +3100,8 @@ class MainActivity : ComponentActivity() {
   }
 
   /** 02: a new recording only from Idle; an unfinished track is continued by [continueRecovery]. */
-  private fun record(resume: Long?) {
-    if (resume != null || recovery !is Recovery.Idle || RecordingService.activeTrack.value != null) return
+  private fun record() {
+    if (recovery !is Recovery.Idle || RecordingService.activeTrack.value != null) return
     requestStart(null)
   }
 
@@ -3118,7 +3135,7 @@ class MainActivity : ComponentActivity() {
           recovery = Recovery.Pending(resume)
           offerRecoveryHint(resume)
         }
-      }
+      } else hint = failHint(R.string.result_record_not_started)
       return
     }
     if (resume == null) {
@@ -3184,8 +3201,14 @@ class MainActivity : ComponentActivity() {
     recoveryHint = null
   }
 
+  /** 04: the live position the 出发前检查 reads now: the map's fresh fix, else a live service/system fix. */
+  private fun liveHereNow(now: Long = System.currentTimeMillis()): TrackPoint? {
+    val at = currentFix()
+    return liveHere(mapHereFix, at?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }, locationOn, locationReenabledAt, now)
+  }
+
   /** The phone as the 出发前检查 reads it (§8.3 第 1 条), now. */
-  private fun phoneState(here: TrackPoint? = currentFix()?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }) = PhoneState(
+  private fun phoneState(here: TrackPoint? = liveHereNow()) = PhoneState(
     precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED,
     locationOn = LocationManagerCompat.isLocationEnabled(getSystemService(LocationManager::class.java)),
     notifications = NotificationManagerCompat.from(this).areNotificationsEnabled(),
@@ -3201,7 +3224,8 @@ class MainActivity : ComponentActivity() {
 
   /** Puts [c] right (C6-16): the system's own dialog or settings, or the download. */
   private fun fixCheck(c: Check) {
-    prefs.edit().remove(PREF_SKIPS + c.name).apply()
+    // 01: offline skips start over only when a download actually started or it's covered (in downloadForTrip).
+    if (c != Check.Offline) prefs.edit().remove(PREF_SKIPS + c.name).apply()
     fixAsked = c == Check.Precise || c == Check.Notifications
     when (c) {
       Check.Precise -> askPermissions.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
@@ -3220,20 +3244,21 @@ class MainActivity : ComponentActivity() {
   /** The 离线地图 the 出发前检查 asks for: along the 参考轨迹, else around where I am. */
   private fun downloadForTrip() {
     if (!online) return run { hint = Hint(getString(R.string.reason_offline)) }
-    when (val offline = phoneState().offline) {
+    val here = liveHereNow()
+    when (val offline = phoneState(here).offline) {
       is OfflineStatus.Uncovered -> when (offline.target) {
         OfflineTarget.Track -> {
           val d = referenceDetail
           if (d == null || d.segments.flatten().isEmpty()) return run { hint = Hint(getString(R.string.check_offline_unknown)) }
-          downloadPackage(d.name, trackRequest(d.segments))
+          if (downloadPackage(d.name, trackRequest(d.segments))) prefs.edit().remove(PREF_SKIPS + Check.Offline.name).apply()
         }
         OfflineTarget.Nearby -> {
-          val at = currentFix() ?: return run { hint = failHint(R.string.result_download_failed, R.string.reason_weak_fix) }
-          downloadNearby(at.latitude, at.longitude, null)
+          val at = here ?: return run { hint = failHint(R.string.result_download_failed, R.string.reason_weak_fix) }
+          if (downloadNearby(at.lat, at.lon, null)) prefs.edit().remove(PREF_SKIPS + Check.Offline.name).apply()
         }
       }
       OfflineStatus.Unknown -> hint = Hint(getString(R.string.check_offline_unknown))
-      OfflineStatus.Covered -> {}
+      OfflineStatus.Covered -> prefs.edit().remove(PREF_SKIPS + Check.Offline.name).apply()
     }
   }
 
@@ -3244,11 +3269,14 @@ class MainActivity : ComponentActivity() {
    * answer, 「1/3」 on each. 跳过 counts; skipped [SKIPS_ENOUGH] times in a row, it isn't brought up on starting again.
    */
   private fun remind() {
-    val failing = failing(phoneState())
+    val state = phoneState()
+    val failing = failing(state)
     // 「连跳」: right since, the count starts over; unknown or offline keeps it (01).
     val kept = keptSkips(failing, Check.entries.associateWith { prefs.getInt(PREF_SKIPS + it.name, 0) })
     prefs.edit().apply { for (c in Check.entries) if (c !in kept) remove(PREF_SKIPS + c.name) }.apply()
-    showReminders(reminders(failing, { kept[it] ?: 0 }, online))
+    // 01: without a known target (no reference and no live fix) there's nothing to download.
+    val due = if (state.offline is OfflineStatus.Unknown) failing - Check.Offline else failing
+    showReminders(reminders(due, { kept[it] ?: 0 }, online))
   }
 
   /** [due] as the reminders up, in place of any still waiting from before; answered, each leaves the set. */
@@ -3287,6 +3315,14 @@ class MainActivity : ComponentActivity() {
     }
   }
 }
+
+/**
+ * 04: the live position the 出发前检查 reads at [nowMs]: the map's measurement if it's live, else [current] if it is.
+ * Same 30 s, location-on and re-enabling rule as [liveFix].
+ */
+internal fun liveHere(map: TrackPoint?, current: TrackPoint?, locationOn: Boolean, reenabledAt: Long?, nowMs: Long): TrackPoint? =
+  liveFix(map, locationOn, reenabledAt, map?.timeMs, nowMs)
+    ?: liveFix(current, locationOn, reenabledAt, current?.timeMs, nowMs)
 
 /** What 轨迹详情's ⋮ opens over it (§8.2 第 8 条). */
 enum class DetailSheet { Rename, Datum, Public, Export, Trim, Merge, MergeName }

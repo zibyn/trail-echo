@@ -1,10 +1,12 @@
 package com.starsdom.trail.recording
 
+import com.starsdom.trail.liveHere
 import com.starsdom.trail.offline.bboxRequest
 import com.starsdom.trail.offline.trackRequest
 import com.starsdom.trail.track.TrackPoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -114,6 +116,17 @@ class PreTripTest {
     val notRight = failing(allGood.copy(offline = uncovered))
     assertEquals(listOf(Check.Offline), reminders(notRight, { 0 }, online = true))
     assertEquals(emptyList<Check>(), reminders(notRight, { 0 }, online = false))
+  }
+
+  // 04/01: without a map fix the fallback fix is live only while fresh; once it expires the check is unknown.
+  @Test fun fallbackFixExpiresToUnknown() {
+    val box = listOf(bboxRequest(107.9, 33.9, 108.1, 34.1))
+    val measured = TrackPoint(1_000, 34.0, 108.0, null)
+    val live = liveHere(map = null, current = measured, locationOn = true, reenabledAt = null, nowMs = 30_999)
+    assertEquals(OfflineStatus.Covered, offlineStatus(true, false, null, live, box))
+    val expired = liveHere(map = null, current = measured, locationOn = true, reenabledAt = null, nowMs = 31_000)
+    assertNull(expired)
+    assertEquals(OfflineStatus.Unknown, offlineStatus(true, false, null, expired, box))
   }
 
   @Test fun brandsThatKillBackgroundApps() {

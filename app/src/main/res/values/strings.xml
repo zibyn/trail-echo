@@ -169,6 +169,7 @@
   <string name="result_import_not_done">导入没成功</string>
   <string name="result_add_failed">添加失败</string>
   <string name="result_save_not_done">保存没成功</string>
+  <string name="result_record_not_started">开始记录没成功</string>
   <string name="result_not_sent">没发出</string>
   <string name="result_position_not_sent">位置没发出</string>
   <string name="result_start_not_sent">起点没发出</string>
