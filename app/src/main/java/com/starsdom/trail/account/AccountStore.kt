@@ -24,15 +24,6 @@ fun nicknameOf(draft: String): String? = draft.trim().takeIf { it.isNotEmpty() &
 /** The 首字 a dot or an avatar shows (ux-v3 §8.4 第 7 条): the first character whole, an emoji included. */
 fun initial(name: String) = if (name.isEmpty()) "" else String(Character.toChars(name.codePointAt(0)))
 
-/** 「+86 138****8000」 (C6-39). */
-fun maskedPhone(phone: String) = "+86 " + phone.take(3) + "****" + phone.takeLast(4)
-
-/** [text] as the 11-digit number the server takes (spaces, dashes and +86 dropped), or null if it's not a mainland mobile. */
-fun mainlandPhone(text: String): String? {
-  val digits = text.filterNot { it == ' ' || it == '-' }.removePrefix("+86").let { if (it.length == 13) it.removePrefix("86") else it }
-  return digits.takeIf { Regex("1[3-9][0-9]{9}").matches(it) }
-}
-
 /**
  * The current account cache, bound to its environment and numeric id. On first start after upgrading it also clears the
  * pre-Polaris encrypted token and its nickname/avatar cache, while leaving local tracks, 标注 and the sync ownership

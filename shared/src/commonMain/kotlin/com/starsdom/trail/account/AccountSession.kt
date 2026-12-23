@@ -72,7 +72,7 @@ class AccountSession(
     val saved = cache.read()
     if (tokens == null || saved == null || saved.environment != environment || saved.id <= 0) {
       clearLocal(SignOutReason.Expired)
-      if (tokens != null) clearPolarisBestEffort()
+      clearPolarisBestEffort()
       return RestoreResult.SignedOut
     }
     return mutex.withLock {
@@ -89,9 +89,10 @@ class AccountSession(
     runCatching { withTimeoutOrNull(3_000) { polaris.signOut() } }
   }
 
-  private suspend fun clearLocal(reason: SignOutReason): Account? {
+  private suspend fun clearLocal(reason: SignOutReason, expected: Account? = null): Account? {
     val old = mutex.withLock {
       val previous = _account.value
+      if (expected != null && previous?.sameSession(expected) != true) return@withLock null
       generation++
       _account.value = null
       cache.write(null)
@@ -130,8 +131,8 @@ class AccountSession(
     runCatching { polaris.signOut() }
   }
 
-  suspend fun invalidate(reason: SignOutReason = SignOutReason.Remote) {
-    clearLocal(reason)
+  suspend fun invalidate(account: Account, reason: SignOutReason = SignOutReason.Remote) {
+    if (clearLocal(reason, account) == null) return
     runCatching { polaris.signOut() }
   }
 

@@ -446,8 +446,6 @@ class MainActivity : ComponentActivity() {
   private val login by lazy { AccountRuntime.signIn(this) }
   /** Logged in (§2.12); null: everything but 队伍 and 同步 works, data stays on the phone. */
   private var account by mutableStateOf<Account?>(null)
-  /** The old encrypted credential was cleared on this start: do not auto-upload until ticket 05 decides ownership. */
-  private var legacyCleared = false
   /** Its 昵称 (#184), kept from the last time the server said; null until it has. */
   private var nickname by mutableStateOf<String?>(null)
   /** Its 头像 id (#185) as the server last said (null: none), one being uploaded or dropped, and a picked one being cropped (Page.Crop). */
@@ -706,7 +704,8 @@ class MainActivity : ComponentActivity() {
     leftHanded = prefs.getBoolean(PREF_LEFT_HANDED, false)
     offTrackM = prefs.getInt(PREF_OFF_TRACK, OFF_TRACK_M)
     val restored = AccountRuntime.restore(this)
-    legacyCleared = restored is RestoreResult.LegacyCleared
+    // The old encrypted credential was cleared on this start: do not auto-upload until ticket 05 decides ownership.
+    val legacyCleared = restored is RestoreResult.LegacyCleared
     account = accounts.account.value
     nickname = account?.nickname
     myAvatar = account?.avatar
@@ -1881,7 +1880,7 @@ class MainActivity : ComponentActivity() {
                     val me = try {
                       net.putMeNickname(nicknameRequestDto = NicknameRequestDto(n), block = acct.auth()).body()
                     } catch (e: OfflineError) {
-                      if (e.code == "account_deleted") onAccountGone()
+                      if (e.code == "account_deleted") onAccountGone(acct)
                       throw e
                     }
                     if (accounts.updateProfile(acct, me.nickname, me.avatar.orNull()) == null) throw OfflineError("unauthorized")
@@ -1911,7 +1910,7 @@ class MainActivity : ComponentActivity() {
                     }
                   },
                   onDeleted = {
-                    CloudSync.forget(this@MainActivity)
+                    account?.let { CloudSync.forget(this@MainActivity, it) }
                     syncOn = false
                     syncNeedsConsent = false
                     syncConsent = null
@@ -2749,7 +2748,7 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
-    result.onFailure { if (it.errorCode == "account_deleted") onAccountGone() }
+    result.onFailure { if (it.errorCode == "account_deleted") onAccountGone(acct) }
   }
 
   /**
@@ -2782,7 +2781,7 @@ class MainActivity : ComponentActivity() {
             myAvatar = updated.avatar
           }
         }.onFailure {
-          if (it.errorCode == "account_deleted") onAccountGone()
+          if (it.errorCode == "account_deleted") onAccountGone(acct)
           else hint = failHint(R.string.result_avatar_not_changed, reasonOf(it.errorCode), retry)
         }
       }
@@ -2790,9 +2789,10 @@ class MainActivity : ComponentActivity() {
   }
 
   /** The server said this account no longer exists: stop upload/team work, keep local data, clear the association. */
-  private fun onAccountGone() {
-    CloudSync.forget(this)
-    lifecycleScope.launch { accounts.invalidate(SignOutReason.Remote) }
+  private fun onAccountGone(acct: Account) {
+    if (accounts.account.value?.sameSession(acct) != true) return
+    CloudSync.forget(this, acct)
+    lifecycleScope.launch { accounts.invalidate(acct, SignOutReason.Remote) }
   }
 
   /** When 同步 last went through, 「14:05」, if ever. */

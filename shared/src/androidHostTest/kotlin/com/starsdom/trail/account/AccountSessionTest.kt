@@ -64,6 +64,16 @@ class AccountSessionTest {
   }
 
   @Test
+  fun undecodableStoredTokensAreRemovedOnRestore() = runTest {
+    polarisServer.store.value = "{not-json"
+    cache.value = cached
+    assertEquals(RestoreResult.SignedOut, session.restore())
+    assertNull(session.account.value)
+    assertNull(cache.value)
+    assertNull(polarisServer.store.value)
+  }
+
+  @Test
   fun tokensWithoutACachedAccountAreNotATrailEchoSignIn() = runTest {
     polarisServer.store.value = cachedTokens()
     cache.value = null
@@ -265,7 +275,7 @@ class AccountSessionTest {
     val collector = launch(UnconfinedTestDispatcher(testScheduler)) { session.events.collect { events += it } }
     val acct = session.publish(me(), "+86 138****8000")
 
-    session.invalidate(SignOutReason.Remote)
+    session.invalidate(acct, SignOutReason.Remote)
     assertNull(session.account.value)
     assertNull(cache.value)
     assertNull(polarisServer.store.value)
@@ -273,6 +283,26 @@ class AccountSessionTest {
     assertEquals(acct, out.account)
     assertEquals(SignOutReason.Remote, out.reason)
     assertEquals("unauthorized", assertFails { acct.token() }.let { (it as OfflineError).code })
+    collector.cancel()
+  }
+
+  @Test
+  fun staleInvalidationFromAnEarlierSessionLeavesTheNewAccountAlone() = runTest {
+    polarisServer.store.value = cachedTokens()
+    val events = mutableListOf<AccountEvent>()
+    val collector = launch(UnconfinedTestDispatcher(testScheduler)) { session.events.collect { events += it } }
+    val a = session.publish(me(5, "岩羊27"), "+86 138****8000")
+    val b = session.publish(me(6, "云杉9"), "+86 139****9000")
+
+    session.invalidate(a, SignOutReason.Remote)
+
+    assertEquals(b, session.account.value)
+    assertEquals("云杉9", cache.value!!.nickname)
+    assertEquals("+86 139****9000", cache.value!!.maskedPhone)
+    assertEquals(cachedTokens(), polarisServer.store.value)
+    assertEquals("at1", b.token())
+    assertEquals(0, polarisServer.calls("/revoke"))
+    assertTrue(events.filterIsInstance<AccountEvent.SignedOut>().isEmpty())
     collector.cancel()
   }
 

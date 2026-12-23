@@ -33,9 +33,6 @@ class PolarisSignIn(
    */
   private val provision: suspend (token: String, idToken: String?) -> MeDto,
 ) {
-  constructor(polaris: Polaris, session: AccountSession, provision: suspend (token: String) -> MeDto) :
-    this(polaris, session, { token, _ -> provision(token) })
-
   private var attempt = 0L
   private var challenge: AuthSession? = null
   private var loginPhone: String? = null
@@ -50,7 +47,7 @@ class PolarisSignIn(
   }
 
   suspend fun sendCode(phone: String, termsVersion: String): SignInState {
-    val digits = mainlandDigits(phone) ?: throw OfflineError("invalid_phone")
+    val digits = mainlandPhone(phone) ?: throw OfflineError("invalid_phone")
     val mine = ++attempt
     challenge = null
     pendingProvision = false
@@ -70,7 +67,7 @@ class PolarisSignIn(
 
   suspend fun sendPhoneCode(phone: String): SignInState {
     val current = challenge ?: throw OfflineError("invalid_session")
-    val digits = mainlandDigits(phone) ?: throw OfflineError("invalid_phone")
+    val digits = mainlandPhone(phone) ?: throw OfflineError("invalid_phone")
     val mine = ++attempt
     val sent = try {
       polaris.sendCode("+86$digits", current)
@@ -199,7 +196,7 @@ class PolarisSignIn(
     pendingProvision = false
     challenge = null
     loginPhone = null
-    return SignInState.SignedIn(session.publish(me, maskedLoginPhone(phone)))
+    return SignInState.SignedIn(session.publish(me, maskedPhone(phone)))
   }
 
   /** The in-flight result belongs to an older attempt or a cancel: discard it and any tokens it just stored. */
@@ -225,10 +222,12 @@ class PolarisSignIn(
   }
 }
 
-private fun mainlandDigits(text: String): String? {
+/** [text] as the 11-digit number the server takes (spaces, dashes and +86 dropped), or null if it's not a mainland mobile. */
+fun mainlandPhone(text: String): String? {
   val digits = text.filterNot { it == ' ' || it == '-' }.removePrefix("+86").let { if (it.length == 13) it.removePrefix("86") else it }
   return digits.takeIf { Regex("1[3-9][0-9]{9}").matches(it) }
 }
 
-private fun maskedLoginPhone(digits: String): String? =
+/** 「+86 138****8000」 (C6-39), or null when [digits] is not an 11-digit number. */
+fun maskedPhone(digits: String): String? =
   digits.takeIf { it.length == 11 }?.let { "+86 ${it.take(3)}****${it.takeLast(4)}" }
