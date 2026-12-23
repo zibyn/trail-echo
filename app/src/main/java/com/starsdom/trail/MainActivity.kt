@@ -819,16 +819,9 @@ class MainActivity : ComponentActivity() {
         recovery = Recovery.Idle
         unfinishedTrack = null
       }
-      recovery is Recovery.Checking -> lifecycleScope.launch {
-        val open = library.openTrack()
-        if (recovery is Recovery.Checking) {
-          if (RecordingService.activeTrack.value != null) {
-            recovery = Recovery.Idle
-            unfinishedTrack = null
-          } else if (open == null) recovery = Recovery.Idle else offerRecovery(open)
-        }
-      }
-      recovery is Recovery.Pending -> offerRecoveryHint((recovery as Recovery.Pending).id)
+      recovery is Recovery.Checking -> verifyRecovery(null)
+      recovery is Recovery.Pending -> verifyRecovery((recovery as Recovery.Pending).id)
+      else -> (recovery as? Recovery.Deciding)?.takeIf { it.resume }?.let { verifyDeciding(it.id) }
     }
     // 首次打开 (§8.1): one 介绍 asking for location, until answered either way; nothing to ask if it's given already.
     if (!prefs.getBoolean(PREF_INTRO_ANSWERED, false)) {
@@ -3149,28 +3142,84 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  /**
+   * 02/03: only an unfinished track is offered: [id] when restored, else the newest one. One already ended is dropped
+   * without a 中断提示条, and another unfinished track left over is offered instead (04); a stale answer is ignored.
+   */
+  private fun verifyRecovery(id: Long?) {
+    val seen = recovery
+    lifecycleScope.launch {
+      val open = if (id != null && library.isOpen(id)) id else library.openTrack()
+      if (recovery != seen) return@launch
+      if (RecordingService.activeTrack.value != null) {
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+      } else if (open == null) {
+        dismissRecoveryHint()
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+      } else if (seen is Recovery.Pending && open == id) offerRecoveryHint(open)
+      else offerRecovery(open)
+    }
+  }
+
+  /** 02/03: a restored 继续 still waiting for permission or the switch is kept only while its track is still open. */
+  private fun verifyDeciding(id: Long) {
+    val seen = recovery
+    lifecycleScope.launch {
+      if (library.isOpen(id)) return@launch
+      val next = library.openTrack()
+      if (recovery != seen) return@launch
+      if (RecordingService.activeTrack.value != null || next == null) {
+        dismissRecoveryHint()
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+      } else offerRecovery(next)
+    }
+  }
+
   /** 02: 继续 from the 主键 or the 提示条; only a Pending decision is accepted. */
   private fun continueRecovery(id: Long) {
     val current = recovery
     if (current !is Recovery.Pending || current.id != id) return
-    recovery = Recovery.Deciding(id, resume = true)
+    val deciding = Recovery.Deciding(id, resume = true)
+    recovery = deciding
     dismissRecoveryHint()
-    requestStart(id)
+    lifecycleScope.launch {
+      // 03: an already ended track is never continued; re-query instead of asking the service for it.
+      if (!library.isOpen(id)) {
+        val next = library.openTrack()
+        if (recovery != deciding) return@launch
+        if (next != null) offerRecovery(next) else {
+          recovery = Recovery.Idle
+          unfinishedTrack = null
+        }
+        return@launch
+      }
+      if (recovery != deciding) return@launch
+      requestStart(id)
+    }
   }
 
   /** 02: 结束 on an unfinished track; only a Pending decision is accepted. */
   private fun endRecovery(id: Long) {
     val current = recovery
     if (current !is Recovery.Pending || current.id != id) return
-    recovery = Recovery.Deciding(id, resume = false)
+    val deciding = Recovery.Deciding(id, resume = false)
+    recovery = deciding
     dismissRecoveryHint()
     lifecycleScope.launch {
       val savedM = library.finishRecording(id, ::recordingNameFrom)
-      if (recovery == Recovery.Deciding(id, resume = false)) {
+      if (recovery != deciding) return@launch
+      // 04: another historical unfinished track stays offered, never silently adopted by a later new start.
+      val next = library.openTrack()
+      if (recovery != deciding) return@launch
+      val saved = savedM?.let { Hint(getString(R.string.hint_saved, distanceText(it))) } ?: Hint(getString(R.string.hint_not_saved_no_fix))
+      if (next != null) offerRecovery(next) else {
         recovery = Recovery.Idle
         unfinishedTrack = null
-        hint = Hint(savedM?.let { getString(R.string.hint_saved, distanceText(it)) } ?: getString(R.string.hint_not_saved_no_fix))
       }
+      hint = saved
     }
   }
 

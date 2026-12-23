@@ -495,6 +495,34 @@ class TrackLibraryTest {
     assertEquals(trackStats(db.segments(id)).distanceM, m, 0.01)
   }
 
+  /** A second unfinished track left by an older version, beyond the one [TrackDb.startTrack] makes (02). */
+  private fun legacyUnfinished(startedAt: Long, point: TrackPoint): Long = db.atomically {
+    val id = insertOrThrow("track", null, android.content.ContentValues().apply { put("started_at", startedAt); put("added_at", startedAt) })
+    db.addPoint(id, 0, point)
+    id
+  }
+
+  // 03/04: 结束 on a track already ended by an interrupted finish keeps its end time and name, and leaves other unfinished tracks be.
+  @Test fun endingAnAlreadyEndedTrackChangesNothing() = runTest {
+    val lib = library()
+    val id = db.startTrack(1_000)
+    db.addPoint(id, 0, TrackPoint(1_000, 34.0, 108.0, null))
+    db.addPoint(id, 0, TrackPoint(9_000, 34.01, 108.0, null))
+    db.endTrack(id, 10_000)
+    db.setName(id, "已保存")
+    val older = legacyUnfinished(500, TrackPoint(700, 34.0, 108.0, null))
+    assertEquals(10_000L, db.pendingTracks().single { it.id == id }.endedAt)
+
+    val m = lib.finishRecording(id) { "覆盖 ${it.timeMs}" }
+    runCurrent()
+
+    assertEquals(10_000L, db.pendingTracks().single { it.id == id }.endedAt)
+    assertEquals("已保存", db.detail(id)!!.name)
+    assertEquals(trackStats(db.segments(id)).distanceM, m!!, 0.01)
+    assertEquals(older, lib.openTrack())
+    assertEquals(listOf(0), db.rawPoints(older).map { it.segment })
+  }
+
   // C3-28: without a point, nothing to keep; its 标注 stay on their own.
   @Test fun aCutOffRecordingWithoutPointsGoes() = runTest {
     val lib = library()

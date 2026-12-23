@@ -59,6 +59,16 @@ class TrackDbTest {
     assertEquals(second, db.openTrack())
   }
 
+  // 03: ending at the last point again never moves an ended track's end time.
+  @Test fun endingAtLastPointLeavesAnEndedTrackAlone() {
+    val id = db.startTrack(1000)
+    db.addPoint(id, 0, TrackPoint(2000, 34.0, 108.0, null))
+    db.endTrack(id, 5000)
+    db.endAtLastPoint(id)
+    assertFalse(db.isOpen(id))
+    assertEquals(5000L, db.pendingTracks().single { it.id == id }.endedAt)
+  }
+
   @Test fun recordingWithoutPointsGoesButItsWaypointsStay() {
     val id = db.startTrack(1000)
     val w = db.addWaypoint(id, 1500, 34.0, 108.0, null)

@@ -235,13 +235,16 @@ class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.
     changed()
   }
 
-  /** Ends [id] at its last point (for a recording whose process was killed). */
-  fun endAtLastPoint(id: Long) {
-    writableDatabase.execSQL(
-      "UPDATE track SET ended_at = coalesce((SELECT max(time) FROM point WHERE track_id = id), started_at) WHERE id = ?",
-      arrayOf(id),
-    )
-    changed()
+  /** Ends [id] at its last point (for a recording whose process was killed); false if it had already ended. */
+  fun endAtLastPoint(id: Long): Boolean {
+    val ended = writableDatabase.compileStatement(
+      "UPDATE track SET ended_at = coalesce((SELECT max(time) FROM point WHERE track_id = track.id), started_at) WHERE id = ? AND ended_at IS NULL",
+    ).use { statement ->
+      statement.bindLong(1, id)
+      statement.executeUpdateDelete()
+    }
+    if (ended > 0) changed()
+    return ended > 0
   }
 
   /** A recording that never got a point (C3-28): gone, its 标注 kept on their own. */
@@ -252,11 +255,14 @@ class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.
     delete("track", "id = ?", arrayOf(id.toString()))
   }
 
-  /** A track never ended: its recording was killed, or is running now. */
-  fun openTrack(): Long? =
-    readableDatabase.rawQuery("SELECT id FROM track WHERE ended_at IS NULL AND NOT deleted AND trashed = 0 ORDER BY id DESC LIMIT 1", null).use { c ->
-      if (c.moveToFirst()) c.getLong(0) else null
+  /** Every track never ended, newest first (02/04). */
+  fun openTracks(): List<Long> =
+    readableDatabase.rawQuery("SELECT id FROM track WHERE ended_at IS NULL AND NOT deleted AND trashed = 0 ORDER BY id DESC", null).use { c ->
+      buildList { while (c.moveToNext()) add(c.getLong(0)) }
     }
+
+  /** A track never ended: its recording was killed, or is running now. */
+  fun openTrack(): Long? = openTracks().firstOrNull()
 
   /** Whether track [id] still exists unended (02): it may be continued, never an ended one. */
   fun isOpen(id: Long): Boolean =

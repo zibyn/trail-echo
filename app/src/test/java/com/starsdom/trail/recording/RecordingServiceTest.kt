@@ -65,6 +65,13 @@ class RecordingServiceTest {
     service.onStartCommand(intent, 0, 1)
   }
 
+  /** Another unfinished track left by an older version, beyond the one [TrackDb.startTrack] makes (02). */
+  private fun legacyUnfinished(startedAt: Long): Long = db.atomically {
+    val id = insertOrThrow("track", null, android.content.ContentValues().apply { put("started_at", startedAt); put("added_at", startedAt) })
+    db.addPoint(id, 0, TrackPoint(startedAt, 34.0, 108.0, null))
+    id
+  }
+
   private fun fix(time: Long, lat: Double = 34.001, lon: Double = 108.0) =
     Location(LocationManager.GPS_PROVIDER).apply {
       this.time = time
@@ -122,6 +129,23 @@ class RecordingServiceTest {
     assertEquals(setOf(id, next), db.trackIds())
     assertEquals(listOf(0), db.rawPoints(id).map { it.segment })
     assertEquals(emptyList<Any>(), db.rawPoints(next!!))
+  }
+
+  // 04: several unfinished tracks left over: a new start adopts none of them without the user's choice.
+  @Test fun aStartWithSeveralUnfinishedTracksAdoptsNone() {
+    val older = db.startTrack(1000)
+    db.addPoint(older, 0, TrackPoint(2000, 34.0, 108.0, null))
+    val newer = legacyUnfinished(3000)
+    val svc = startService()
+
+    command(RecordingService.ACTION_RECORD)
+
+    assertNull(RecordingService.activeTrack.value)
+    svc.onLocationChanged(fix(6000))
+    assertEquals(setOf(older, newer), db.trackIds())
+    assertEquals(listOf(0), db.rawPoints(older).map { it.segment })
+    assertEquals(listOf(0), db.rawPoints(newer).map { it.segment })
+    assertEquals(newer, db.openTrack())
   }
 
   @Test fun ordinaryStartPauseResumeAndStopStillWork() {

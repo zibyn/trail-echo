@@ -236,15 +236,17 @@ class RecordingService : Service(), LocationListener {
       ACTION_SHARE -> session.setSharing(intent.getBooleanExtra(EXTRA_SHARING, true))
       ACTION_RECORD -> if (trackId == 0L) {
         val requested = intent.getLongExtra(EXTRA_TRACK, 0L)
-        val open = db.openTrack()
+        val open = db.openTracks()
         // An unfinished track is continued, whichever entry asked: a stale or ended id starts nothing.
+        // Several historical unfinished tracks: a new start adopts none of them without the user's choice.
         val id = when {
           requested != 0L -> requested.takeIf(db::isOpen)
-          open != null -> open
-          else -> db.startTrack(System.currentTimeMillis())
+          open.size == 1 -> open[0]
+          open.isEmpty() -> db.startTrack(System.currentTimeMillis())
+          else -> null
         }
         if (id == null) idleOrUpdate() else {
-          val continuing = requested != 0L || open != null
+          val continuing = requested != 0L || open.isNotEmpty()
           trackId = id
           segment = if (continuing) db.lastSegment(id) + 1 else 0
           _track.value = if (continuing) db.segments(id) else emptyList()
