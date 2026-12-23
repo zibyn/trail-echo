@@ -50,6 +50,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -93,9 +94,11 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -1328,7 +1331,7 @@ class MainActivity : ComponentActivity() {
           Box(Modifier.fillMaxSize()) {
             NavDisplay(pages, sceneStrategies = listOf(PageStrategy()), entryProvider = entryProvider {
               entry<MapRoot> {
-                Box(Modifier.fillMaxSize()) {
+                BoxWithConstraints(Modifier.fillMaxSize()) {
                   MaplibreMap(
                     modifier = Modifier.fillMaxSize(),
                     state = state,
@@ -1398,6 +1401,14 @@ class MainActivity : ComponentActivity() {
                   }
                   // §2.2: the 惯用手 side; the top bar and 底栏 don't mirror.
                   val handed = if (leftHanded) Alignment.Start else Alignment.End
+                  // 地图浮层 text stops at 1.3× (§4.3); pages and drawers stay at the system's 2×.
+                  val density = LocalDensity.current
+                  val overlayDensity = remember(density) { Density(density.density, density.fontScale.coerceAtMost(1.3f)) }
+                  var topOverlayHeight by remember { mutableStateOf(0.dp) }
+                  var keysHeight by remember { mutableStateOf(0.dp) }
+                  var fullKeysHeight by remember { mutableStateOf(0.dp) }
+                  var pauseHeight by remember { mutableStateOf(0.dp) }
+                  var stripOpen by remember { mutableStateOf(false) }
                   // Recording, paused too: the layout stays, the 底栏's ▶ is ⏸ and a data line shows (ux-v3 §5.1).
                   val active = recording != null
                   val teamUnread = teamState.unread.isNotEmpty()
@@ -1481,112 +1492,142 @@ class MainActivity : ComponentActivity() {
                     )
                   }
                   // 顶部 (ux-v3 §5.1), top to bottom; what isn't showing leaves no gap. The same recording or not.
-                  Column(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
-                    Column(Modifier.fillMaxWidth().statusBarsPadding().padding(Space.M), verticalArrangement = Arrangement.spacedBy(Space.XS)) {
-                      TopBar(onSearch = { pages.open(Page.Search) }, onLayers = ::openLayers) {
-                        val warn = hereWeather?.let { w -> remember(w, now) { alerts(w, now, now + 12 * 3_600_000L).isNotEmpty() } } == true
-                        WeatherChip(hereWeather, warn, now) { pages.open(Page.Weather(WeatherPlace.Here)) }
-                      }
-                      val syncFailed by CloudSync.failed.collectAsState()
-                      StatusBar(
-                        status(StatusInput(
-                          recording = active,
-                          paused = active && paused,
-                          locationOn = locationOn,
-                          permitted = me.permission !is LocationPermission.NotGranted,
-                          precise = (me.permission as? LocationPermission.Granted)?.accuracy != LocationAccuracyAuthorization.Approximate,
-                          fixAccuracyM = fix?.let { it.horizontalAccuracy?.inMeters ?: 0.0 },
-                          basemap = basemap,
-                          online = online,
-                          downloadPercent = downloadPercent.takeIf { downloading },
-                          syncFailed = syncFailed && syncOn,
-                        )),
-                        onAction = { action ->
-                          when (action) {
-                            StatusAction.OpenLocation -> startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-                            StatusAction.Terrain -> pickBasemap(Basemap.Terrain)
-                            StatusAction.RetrySync -> CloudSync.request(this@MainActivity)
-                          }
-                        },
-                      )
-                      measureFrom?.let { from ->
-                        val to = measureTo
-                        val distance = to?.let { FloatArray(1).also { r -> Location.distanceBetween(from.latitude, from.longitude, it.latitude, it.longitude, r) }[0].toDouble() }
-                        MeasureBanner(distance, onClose = { measureFrom = null; measureTo = null }, Modifier.fillMaxWidth())
+                  Column(
+                    Modifier.align(Alignment.TopCenter).fillMaxWidth().onSizeChanged { size ->
+                      val h = with(density) { size.height.toDp() }
+                      if (h != topOverlayHeight) topOverlayHeight = h
+                    },
+                  ) {
+                    CompositionLocalProvider(LocalDensity provides overlayDensity) {
+                      Column(Modifier.fillMaxWidth().statusBarsPadding().padding(Space.M), verticalArrangement = Arrangement.spacedBy(Space.XS)) {
+                        TopBar(onSearch = { pages.open(Page.Search) }, onLayers = ::openLayers) {
+                          val warn = hereWeather?.let { w -> remember(w, now) { alerts(w, now, now + 12 * 3_600_000L).isNotEmpty() } } == true
+                          WeatherChip(hereWeather, warn, now) { pages.open(Page.Weather(WeatherPlace.Here)) }
+                        }
+                        val syncFailed by CloudSync.failed.collectAsState()
+                        StatusBar(
+                          status(StatusInput(
+                            recording = active,
+                            paused = active && paused,
+                            locationOn = locationOn,
+                            permitted = me.permission !is LocationPermission.NotGranted,
+                            precise = (me.permission as? LocationPermission.Granted)?.accuracy != LocationAccuracyAuthorization.Approximate,
+                            fixAccuracyM = fix?.let { it.horizontalAccuracy?.inMeters ?: 0.0 },
+                            basemap = basemap,
+                            online = online,
+                            downloadPercent = downloadPercent.takeIf { downloading },
+                            syncFailed = syncFailed && syncOn,
+                          )),
+                          onAction = { action ->
+                            when (action) {
+                              StatusAction.OpenLocation -> startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                              StatusAction.Terrain -> pickBasemap(Basemap.Terrain)
+                              StatusAction.RetrySync -> CloudSync.request(this@MainActivity)
+                            }
+                          },
+                        )
+                        measureFrom?.let { from ->
+                          val to = measureTo
+                          val distance = to?.let { FloatArray(1).also { r -> Location.distanceBetween(from.latitude, from.longitude, it.latitude, it.longitude, r) }[0].toDouble() }
+                          MeasureBanner(distance, onClose = { measureFrom = null; measureTo = null }, Modifier.fillMaxWidth())
+                        }
                       }
                     }
                   }
                   // 底部 (ux-v3 §5.1), bottom up: 底栏 (or 轨迹详情's 窄条), the recording's data, 暂停小栏, the 提示条's strip, and the
                   // 圆键列 on the 惯用手 side above it all. A 提示条 never moves 标注; the 暂停小栏 lifts it a strip (§5.4).
-                  Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
-                    Column(Modifier.align(handed).padding(horizontal = Space.M), verticalArrangement = Arrangement.spacedBy(Space.M), horizontalAlignment = handed) {
-                      compass(Modifier)
-                      MapIconButton(R.drawable.add_wght500_24px, stringResource(R.string.zoom_in), { zoom(1.0) })
-                      MapIconButton(R.drawable.remove_wght500_24px, stringResource(R.string.zoom_out), { zoom(-1.0) })
-                      MarkKey(waypointWait != null, ::mark)
-                      LocateButton(follow, onClick = ::locate)
-                    }
-                    Spacer(Modifier.height(HintStrip))
-                    val motion = MaterialTheme.motionScheme
-                    // §3.4: from 暂停's place, scaling up as it fades in; its strip opens on the same spring, so the keys above
-                    // rise with it rather than jump.
-                    AnimatedVisibility(
-                      active && paused,
-                      enter = expandVertically(motion.defaultSpatialSpec(), Alignment.Bottom) + scaleIn(motion.defaultSpatialSpec(), transformOrigin = TransformOrigin(0.5f, 1f)) + fadeIn(motion.defaultEffectsSpec()),
-                      exit = shrinkVertically(motion.defaultSpatialSpec(), Alignment.Bottom) + scaleOut(motion.defaultSpatialSpec(), transformOrigin = TransformOrigin(0.5f, 1f)) + fadeOut(motion.defaultEffectsSpec()),
-                    ) {
-                      PauseBar(
-                        leftHanded,
-                        onResume = { recordingAction("resume"); buzz() },
-                        onEnd = {
-                          // Not stopService: the service carries on for the team. The hold already buzzed.
-                          // Not a point recorded: nothing to keep (C3-28), never 「已保存 · 0 m」.
-                          val empty = recordingLine.all { it.isEmpty() }
-                          startService(Intent(this@MainActivity, RecordingService::class.java).setAction("stop").putExtra(RecordingService.EXTRA_DISCARD, empty))
-                          val id = recording
-                          if (empty || id == null) hint = Hint(getString(R.string.hint_not_saved_no_fix))
-                          else {
-                            // Its back closes it, as after an import (§5.5); its name comes once looked up (§8.3 第 15 条).
-                            drawers = drawers.cameIn(listOf(id), pages)
-                            hint = Hint(getString(R.string.hint_saved, distanceText(live?.distanceM ?: 0.0)))
-                            lifecycleScope.launch { library.nameRecording(id, ::recordingNameFrom) }
-                          }
+                  // 展开数据时先让开顶部与系统栏，再让底部操作占好位置；次级缩放键在空间不够时收起 (§4.2, 04).
+                  val stripShown = (recordingNow != null || reference != null) && detailTrack == null
+                  val pauseShown = active && paused
+                  val peekFull = maxHeight - topOverlayHeight - fullKeysHeight - HintStrip - (if (pauseShown) pauseHeight else 0.dp) - Space.XS
+                  val foldZoom = (stripOpen && stripShown) ||
+                    (detailTrack != null && detailStop == DrawerStop.Peek && fullKeysHeight > 0.dp && peekFull < TrackPeekHeight)
+                  val maxPeek = (maxHeight - topOverlayHeight - keysHeight - HintStrip - (if (pauseShown) pauseHeight else 0.dp) - Space.XS).coerceAtLeast(0.dp)
+                  Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(top = topOverlayHeight)) {
+                    CompositionLocalProvider(LocalDensity provides overlayDensity) {
+                      Column(
+                        Modifier.align(handed).padding(horizontal = Space.M).onSizeChanged { size ->
+                          val h = with(density) { size.height.toDp() }
+                          if (h != keysHeight) keysHeight = h
+                          if (!foldZoom && h != fullKeysHeight) fullKeysHeight = h
                         },
-                        onEndTooShort = { hint = Hint(getString(R.string.hold_to_end)) },
-                        modifier = Modifier.padding(bottom = Space.XS).hintAnchor(),
+                        verticalArrangement = Arrangement.spacedBy(Space.M), horizontalAlignment = handed,
+                      ) {
+                        compass(Modifier)
+                        if (!foldZoom) {
+                          MapIconButton(R.drawable.add_wght500_24px, stringResource(R.string.zoom_in), { zoom(1.0) })
+                          MapIconButton(R.drawable.remove_wght500_24px, stringResource(R.string.zoom_out), { zoom(-1.0) })
+                        }
+                        MarkKey(waypointWait != null, ::mark)
+                        LocateButton(follow, onClick = ::locate)
+                      }
+                      Spacer(Modifier.height(HintStrip))
+                      val motion = MaterialTheme.motionScheme
+                      // §3.4: from 暂停's place, scaling up as it fades in; its strip opens on the same spring, so the keys above
+                      // rise with it rather than jump.
+                      AnimatedVisibility(
+                        active && paused,
+                        enter = expandVertically(motion.defaultSpatialSpec(), Alignment.Bottom) + scaleIn(motion.defaultSpatialSpec(), transformOrigin = TransformOrigin(0.5f, 1f)) + fadeIn(motion.defaultEffectsSpec()),
+                        exit = shrinkVertically(motion.defaultSpatialSpec(), Alignment.Bottom) + scaleOut(motion.defaultSpatialSpec(), transformOrigin = TransformOrigin(0.5f, 1f)) + fadeOut(motion.defaultEffectsSpec()),
+                      ) {
+                        PauseBar(
+                          leftHanded,
+                          onResume = { recordingAction("resume"); buzz() },
+                          onEnd = {
+                            // Not stopService: the service carries on for the team. The hold already buzzed.
+                            // Not a point recorded: nothing to keep (C3-28), never 「已保存 · 0 m」.
+                            val empty = recordingLine.all { it.isEmpty() }
+                            startService(Intent(this@MainActivity, RecordingService::class.java).setAction("stop").putExtra(RecordingService.EXTRA_DISCARD, empty))
+                            val id = recording
+                            if (empty || id == null) hint = Hint(getString(R.string.hint_not_saved_no_fix))
+                            else {
+                              // Its back closes it, as after an import (§5.5); its name comes once looked up (§8.3 第 15 条).
+                              drawers = drawers.cameIn(listOf(id), pages)
+                              hint = Hint(getString(R.string.hint_saved, distanceText(live?.distanceM ?: 0.0)))
+                              lifecycleScope.launch { library.nameRecording(id, ::recordingNameFrom) }
+                            }
+                          },
+                          onEndTooShort = { hint = Hint(getString(R.string.hold_to_end)) },
+                          modifier = Modifier.onSizeChanged { size ->
+                            val h = with(density) { size.height.toDp() }
+                            if (h != pauseHeight) pauseHeight = h
+                          }.padding(bottom = Space.XS).hintAnchor(),
+                        )
+                      }
+                      // §3.3: rising from behind the 底栏 on the expressive spring as recording starts, and back (the only two
+                      // 表现力时刻); with a 参考 it's there before and after, the same strip, coming and going on the standard one.
+                      val stripMotion = if (reference == null) MotionScheme.expressive() else motion
+                      AnimatedVisibility(
+                        stripShown,
+                        modifier = Modifier.weight(1f, fill = false),
+                        enter = expandVertically(stripMotion.defaultSpatialSpec(), Alignment.Bottom) + fadeIn(stripMotion.defaultEffectsSpec()),
+                        exit = shrinkVertically(stripMotion.defaultSpatialSpec(), Alignment.Bottom) + fadeOut(stripMotion.defaultEffectsSpec()),
+                      ) {
+                        DataStrip(
+                          recordingNow, reference, fixAccuracy,
+                          // #139: as 爬升 and 最高海拔, from the recorded points.
+                          altitudeM = recordingLine.lastOrNull()?.lastOrNull()?.ele,
+                          battery = batteryNow,
+                          onOpenReference = { drawers = drawers.open(Drawer.Reference) },
+                          onStopReference = ::stopReference,
+                          onExpandedChange = { stripOpen = it },
+                          modifier = Modifier.padding(horizontal = Space.M, vertical = Space.XS).hintAnchor(),
+                        )
+                      }
+                      // 轨迹详情's 窄条 takes the 底栏's place.
+                      if (detailTrack != null) Spacer(Modifier.height(peekHeight))
+                      else BottomBar(
+                        unread = teamUnread,
+                        update = update != null,
+                        record = recordState,
+                        onTracks = { drawers = drawers.open(Drawer.Tracks(listOf(TrackLayer.List))) },
+                        onTeam = ::openTeam,
+                        // 02: 待恢复 is 继续, same as the 提示条; Checking and Deciding do nothing.
+                        onRecord = { recordActions.primary(recordState) },
+                        onOffline = { pages.open(Page.Offline) },
+                        onSettings = { pages.open(Page.Settings) },
                       )
                     }
-                    // §3.3: rising from behind the 底栏 on the expressive spring as recording starts, and back (the only two
-                    // 表现力时刻); with a 参考 it's there before and after, the same strip, coming and going on the standard one.
-                    val stripMotion = if (reference == null) MotionScheme.expressive() else motion
-                    AnimatedVisibility(
-                      (recordingNow != null || reference != null) && detailTrack == null,
-                      enter = expandVertically(stripMotion.defaultSpatialSpec(), Alignment.Bottom) + fadeIn(stripMotion.defaultEffectsSpec()),
-                      exit = shrinkVertically(stripMotion.defaultSpatialSpec(), Alignment.Bottom) + fadeOut(stripMotion.defaultEffectsSpec()),
-                    ) {
-                      DataStrip(
-                        recordingNow, reference, fixAccuracy,
-                        // #139: as 爬升 and 最高海拔, from the recorded points.
-                        altitudeM = recordingLine.lastOrNull()?.lastOrNull()?.ele,
-                        battery = batteryNow,
-                        onOpenReference = { drawers = drawers.open(Drawer.Reference) },
-                        onStopReference = ::stopReference,
-                        modifier = Modifier.padding(horizontal = Space.M, vertical = Space.XS).hintAnchor(),
-                      )
-                    }
-                    // 轨迹详情's 窄条 takes the 底栏's place.
-                    if (detailTrack != null) Spacer(Modifier.height(peekHeight))
-                    else BottomBar(
-                      unread = teamUnread,
-                      update = update != null,
-                      record = recordState,
-                      onTracks = { drawers = drawers.open(Drawer.Tracks(listOf(TrackLayer.List))) },
-                      onTeam = ::openTeam,
-                      // 02: 待恢复 is 继续, same as the 提示条; Checking and Deciding do nothing.
-                      onRecord = { recordActions.primary(recordState) },
-                      onOffline = { pages.open(Page.Offline) },
-                      onSettings = { pages.open(Page.Settings) },
-                    )
                   }
                   if (drawers.open == Drawer.Me) {
                     // C2-14: 「我的位置」, ［⊕ 标注］［分享坐标］.
@@ -1602,7 +1643,7 @@ class MainActivity : ComponentActivity() {
                   // ux-v2 §4.1: one drawer at a time, the next one opened replacing it (nav/Drawers.kt). Back goes to them once no
                   // 整页 is left over the map (登录 included, a drawer opened by itself under it waiting, #196).
                   BackHandler(enabled = pages.size == 1 && drawers != Drawers()) { drawers = drawers.back() }
-                  LaunchedEffect(detailTrack) { detailSheet = null; detailStop = DrawerStop.Peek }
+                  LaunchedEffect(detailTrack) { detailSheet = null; detailStop = DrawerStop.Peek; stripOpen = false }
                   LaunchedEffect(highlighted) { if (highlighted != null) { delay(2_000); highlighted = null } }
                   // On screen, the 对话 is read as it comes, and its notification goes; without a socket (ended, or no
                   // location) the open 队伍页 is caught up every 10 s.
@@ -1696,6 +1737,7 @@ class MainActivity : ComponentActivity() {
                       },
                       onTap = { if (inDetail) detailStop = if (detailStop == DrawerStop.Peek) DrawerStop.Half else DrawerStop.Peek else trackFull = !trackFull },
                       onPeek = { peekHeight = it },
+                      maxPeekHeight = maxPeek,
                     ) {
                       AnimatedContent(
                         lastPage,
@@ -2195,7 +2237,10 @@ class MainActivity : ComponentActivity() {
           hints.firstOrNull { it.sticky }?.let { ask -> BackHandler { hints = hints - ask } }
           if (hints.any { it.pick }) Crosshair(Modifier.align(Alignment.Center))
           hint?.let { h -> LaunchedEffect(h) { hintMs(h)?.let { delay(it); hint = null } } }
-          HintHost(hint, onClose = { hint = null })
+          val hintDensity = LocalDensity.current
+          CompositionLocalProvider(LocalDensity provides Density(hintDensity.density, hintDensity.fontScale.coerceAtMost(1.3f))) {
+            HintHost(hint, onClose = { hint = null })
+          }
           if (ClientOutdated.prompt.collectAsState().value) {
             UpgradePrompt(onUpgrade = {
               ClientOutdated.prompt.value = false

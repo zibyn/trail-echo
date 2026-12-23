@@ -1,6 +1,7 @@
 package com.starsdom.trail.recording
 
 import androidx.annotation.StringRes
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -13,7 +14,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -30,7 +34,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -262,35 +270,63 @@ fun DataStrip(
   onOpenReference: () -> Unit,
   onStopReference: () -> Unit,
   modifier: Modifier = Modifier,
+  onExpandedChange: (Boolean) -> Unit = {},
 ) {
   val (stats, pausedMs) = rec?.let { live(it) } ?: (null to null)
   val s = strip(stats, pausedMs, ref, fixAccuracyM) ?: return
   var open by remember(rec != null) { mutableStateOf(false) }
   var drag by remember { mutableFloatStateOf(0f) }
+  var collapseDrag by remember { mutableFloatStateOf(0f) }
   val density = LocalDensity.current
+  val far = with(density) { 24.dp.toPx() }
+  LaunchedEffect(open) { onExpandedChange(open) }
+  // 面板滚到顶再下拉才收起；滚动数据与收起手势各管各的。
+  val panelScroll = object : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+      if (!open || available.y <= 0f) { collapseDrag = 0f; return Offset.Zero }
+      collapseDrag += available.y
+      if (collapseDrag > far) { collapseDrag = 0f; open = false }
+      return Offset(0f, available.y)
+    }
+  }
   CompositionLocalProvider(LocalDensity provides Density(density.density, density.fontScale.coerceAtMost(1.3f))) {
     val shape = if (open) MaterialTheme.shapes.large else CircleShape
     val toggle = { if (rec != null) open = !open else onOpenReference() }
-    StripSurface(s.alert, shape, modifier.draggable(
-      rememberDraggableState { drag += it }, Orientation.Vertical,
-      onDragStarted = { drag = 0f },
-      onDragStopped = {
-        val far = with(density) { 24.dp.toPx() }
-        if (drag < -far && rec != null) open = true else if (drag < -far) onOpenReference() else if (drag > far) open = false
-      },
-    )) {
+    StripSurface(s.alert, shape, modifier) {
       Column {
-        if (open && stats != null) Panel(panel(stats, altitudeM, battery, ref), s.dim, ref != null, onStopReference)
-        Row(Modifier.heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-          if (s.alert) Icon(R.drawable.warning_fill1_24px, null, Modifier.padding(start = Space.L))
-          val label = stringResource(if (rec != null) R.string.cell_more else R.string.cell_reference)
-          val speech = spokenRow(s.cells)
-          CellRow(
-            s.cells, s.dim,
-            Modifier.weight(1f).heightIn(min = 56.dp).clickable(onClick = toggle).padding(horizontal = Space.M, vertical = Space.XS)
-              .clearAndSetSemantics { contentDescription = speech; onClick(label) { toggle(); true } },
-          )
-          if (s.closable) Box(Modifier.size(56.dp).clickable(onClick = onStopReference), contentAlignment = Alignment.Center) { Icon(R.drawable.close_wght500_24px, stringResource(R.string.stop_reference)) }
+        if (open && stats != null) Panel(
+          panel(stats, altitudeM, battery, ref), s.dim, ref != null, onStopReference,
+          Modifier.weight(1f, fill = false).nestedScroll(panelScroll),
+        )
+        Row(
+          Modifier.fillMaxWidth().heightIn(min = 56.dp).draggable(
+            rememberDraggableState { drag += it }, Orientation.Vertical,
+            onDragStarted = { drag = 0f },
+            onDragStopped = {
+              if (drag < -far && rec != null) open = true else if (drag < -far) onOpenReference() else if (drag > far) open = false
+            },
+          ),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          if (open && stats != null) {
+            // 面板里已有全部九项，不再重复三格摘要；这一行只留收起把手。
+            val label = stringResource(R.string.cell_collapse)
+            Box(
+              Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(onClick = toggle).padding(vertical = Space.XS)
+                .clearAndSetSemantics { contentDescription = label; onClick(label) { toggle(); true } },
+              contentAlignment = Alignment.Center,
+            ) { Box(Modifier.size(40.dp, 4.dp).background(MaterialTheme.colorScheme.outline, RoundedCornerShape(2.dp))) }
+          } else {
+            if (s.alert) Icon(R.drawable.warning_fill1_24px, null, Modifier.padding(start = Space.L))
+            val label = stringResource(if (rec != null) R.string.cell_more else R.string.cell_reference)
+            val speech = spokenRow(s.cells)
+            CellRow(
+              s.cells, s.dim,
+              Modifier.weight(1f).heightIn(min = 56.dp).clickable(onClick = toggle).padding(horizontal = Space.M, vertical = Space.XS)
+                .clearAndSetSemantics { contentDescription = speech; onClick(label) { toggle(); true } },
+            )
+            if (s.closable) Box(Modifier.size(56.dp).clickable(onClick = onStopReference), contentAlignment = Alignment.Center) { Icon(R.drawable.close_wght500_24px, stringResource(R.string.stop_reference)) }
+          }
         }
       }
     }
@@ -357,17 +393,17 @@ internal fun CellText(label: String, value: String, dim: Boolean, modifier: Modi
   Text(label, color = color.copy(alpha = color.alpha * 0.8f), style = MaterialTheme.typography.labelMedium)
 }
 
-/** The 上拉面板: three columns, then ［取消参考］ with a 参考 (C3-12). */
+/** The 上拉面板: three columns, then ［取消参考］ with a 参考 (C3-12), scrolling inside its bounded height. */
 @Composable
-private fun Panel(cells: List<Cell>, dim: Boolean, reference: Boolean, onStopReference: () -> Unit) =
-  Column(Modifier.padding(start = Space.L, end = Space.L, top = Space.L), verticalArrangement = Arrangement.spacedBy(Space.M)) {
+private fun Panel(cells: List<Cell>, dim: Boolean, reference: Boolean, onStopReference: () -> Unit, modifier: Modifier = Modifier) =
+  Column(modifier.verticalScroll(rememberScrollState()).padding(start = Space.L, end = Space.L, top = Space.L, bottom = Space.M), verticalArrangement = Arrangement.spacedBy(Space.M)) {
     for (row in cells.chunked(3)) {
       val speech = spokenRow(row)
       CellRow(row, dim, Modifier.clearAndSetSemantics { contentDescription = speech }, columns = 3)
     }
     if (reference) Text(
       stringResource(R.string.stop_reference),
-      Modifier.heightIn(min = 48.dp).clickable(onClick = onStopReference).padding(vertical = Space.M),
+      Modifier.heightIn(min = 56.dp).clickable(onClick = onStopReference).padding(vertical = Space.M),
       MaterialTheme.colorScheme.primary, textAlign = TextAlign.Start,
     )
   }

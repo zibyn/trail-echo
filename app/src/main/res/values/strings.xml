@@ -123,6 +123,7 @@
   <string name="speech_seconds">%d 秒</string>
   <string name="stop_reference">取消参考</string>
   <string name="cell_more">更多数据</string>
+  <string name="cell_collapse">收起数据</string>
   <string name="hint_reference_stopped">已取消参考</string>
   <string name="cell_reference">参考轨迹</string>
 
