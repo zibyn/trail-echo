@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -315,6 +316,8 @@ type teams struct {
 type teamSub struct {
 	user int64
 	ch   chan api.Team // closed when the socket should end
+	stop chan struct{} // closed by disconnectUser to cut it at once
+	cut  atomic.Bool   // set with stop, checked before every push
 }
 
 func newTeams(store teamStore, images string) *teams {
@@ -368,6 +371,22 @@ func (tm *teams) change(ctx context.Context, id, user int64, fn func(t api.Team,
 		return false
 	})
 	return nil
+}
+
+// disconnectUser closes every live socket of user at once and releases their subscriptions (07 注销账号).
+func (tm *teams) disconnectUser(user int64) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	for id, subs := range tm.subs {
+		tm.subs[id] = slices.DeleteFunc(subs, func(s *teamSub) bool {
+			if s.user != user {
+				return false
+			}
+			s.cut.Store(true)
+			close(s.stop)
+			return true
+		})
+	}
 }
 
 func isMember(t api.Team, user int64) bool {
@@ -590,6 +609,8 @@ func (s *server) PostTeamEnd(ctx context.Context, req api.PostTeamEndRequestObje
 
 func (s *server) GetTeamLive(ctx context.Context, req api.GetTeamLiveRequestObject) (api.GetTeamLiveResponseObject, error) {
 	u, tm := userOf(ctx).id, s.teams
+	// The socket may not outlive the verified access token that opened it (06); the same JWT's exp is used.
+	exp := identityOf(ctx).Exp
 	// Under the lock, so no change slips in between the first message and the subscription.
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
@@ -600,14 +621,14 @@ func (s *server) GetTeamLive(ctx context.Context, req api.GetTeamLiveRequestObje
 	if !ok {
 		return api.GetTeamLive404JSONResponse{TeamNotFoundJSONResponse: teamNotFound}, nil
 	}
-	sub := &teamSub{user: u, ch: make(chan api.Team, 32)}
+	sub := &teamSub{user: u, ch: make(chan api.Team, 32), stop: make(chan struct{})}
 	sub.ch <- t
 	if t.Ended {
 		close(sub.ch)
 	} else {
 		tm.subs[req.Id] = append(tm.subs[req.Id], sub)
 	}
-	return teamLive{r: requestOf(ctx), sub: sub, drop: func() {
+	return teamLive{r: requestOf(ctx), sub: sub, exp: exp, drop: func() {
 		tm.mu.Lock()
 		defer tm.mu.Unlock()
 		tm.subs[req.Id] = slices.DeleteFunc(tm.subs[req.Id], func(s *teamSub) bool { return s == sub })
@@ -618,6 +639,7 @@ func (s *server) GetTeamLive(ctx context.Context, req api.GetTeamLiveRequestObje
 type teamLive struct {
 	r    *http.Request
 	sub  *teamSub
+	exp  time.Time
 	drop func()
 }
 
@@ -631,10 +653,24 @@ func (l teamLive) VisitGetTeamLiveResponse(w http.ResponseWriter) error {
 	ctx := c.CloseRead(context.Background()) // done once the client goes; the client sends nothing
 	ping := time.NewTicker(time.Minute)
 	defer ping.Stop()
+	expired := time.NewTimer(time.Until(l.exp))
+	defer expired.Stop()
 	for {
+		// At exp the token is no longer valid: stop pushing, release the subscription and close; pings cannot extend it.
+		if !time.Now().Before(l.exp) {
+			l.drop()
+			return c.Close(websocket.StatusNormalClosure, "")
+		}
 		select {
+		case <-expired.C:
+			l.drop()
+			return c.Close(websocket.StatusNormalClosure, "")
+		case <-l.sub.stop:
+			l.drop()
+			return c.Close(websocket.StatusNormalClosure, "")
 		case t, open := <-l.sub.ch:
-			if !open {
+			if !open || l.sub.cut.Load() || !time.Now().Before(l.exp) {
+				l.drop()
 				return c.Close(websocket.StatusNormalClosure, "")
 			}
 			t.Me = l.sub.user

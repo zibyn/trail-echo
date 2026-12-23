@@ -27,6 +27,8 @@ kotlin {
       api("org.jetbrains.kotlinx:kotlinx-datetime:0.8.0")
       implementation("io.ktor:ktor-client-content-negotiation:3.6.0")
       implementation("io.ktor:ktor-serialization-kotlinx-json:3.6.0")
+      // The Polaris KMP SDK, composed from build/polaris/sdk/kmp (scripts/fetch-polaris.sh).
+      api("com.zibyn.polaris:polaris:0.1.0")
     }
     commonTest.dependencies {
       implementation(kotlin("test"))

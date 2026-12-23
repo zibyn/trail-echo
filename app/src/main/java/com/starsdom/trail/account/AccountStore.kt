@@ -1,17 +1,14 @@
 package com.starsdom.trail.account
 
-// 登录 (spec §2.12): +86 numbers only, by a texted code. Asked for only by 队伍 and 开启同步; logged out,
-// everything else works and data stays on the phone.
+// 登录 (spec §2.12): +86 numbers only, by a texted code through Polaris. Asked for only by 队伍 and 开启同步; logged out,
+// everything else works and data stays on the phone. The Polaris SDK owns the encrypted tokens; here only the current
+// account's numeric id and display cache are kept, plus clearing the old Trail Echo encrypted credential on upgrade.
 
 import android.content.SharedPreferences
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
+import com.starsdom.trail.net.wire
 import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 
 /** SharedPreferences: the account's 昵称 as last heard from the server (ux-v3 §8.4 第 5 条). */
 const val PREF_NICKNAME = "nickname"
@@ -27,49 +24,43 @@ fun nicknameOf(draft: String): String? = draft.trim().takeIf { it.isNotEmpty() &
 /** The 首字 a dot or an avatar shows (ux-v3 §8.4 第 7 条): the first character whole, an emoji included. */
 fun initial(name: String) = if (name.isEmpty()) "" else String(Character.toChars(name.codePointAt(0)))
 
-/** 「+86 138****8000」 (C6-39). */
-fun maskedPhone(phone: String) = "+86 " + phone.take(3) + "****" + phone.takeLast(4)
-
-/** [text] as the 11-digit number the server takes (spaces, dashes and +86 dropped), or null if it's not a mainland mobile. */
-fun mainlandPhone(text: String): String? {
-  val digits = text.filterNot { it == ' ' || it == '-' }.removePrefix("+86").let { if (it.length == 13) it.removePrefix("86") else it }
-  return digits.takeIf { Regex("1[3-9][0-9]{9}").matches(it) }
-}
-
 /**
- * The [Account], kept in [prefs] encrypted with an AES key that never leaves the Android Keystore. A backup
- * restored onto another phone can't be decrypted there, so it reads as logged out.
+ * The current account cache, bound to its environment and numeric id. On first start after upgrading it also clears the
+ * pre-Polaris encrypted token and its nickname/avatar cache, while leaving local tracks, 标注 and the sync ownership
+ * fact for ticket 05.
  */
-class AccountStore(private val prefs: SharedPreferences) {
-  fun get(): Account? = prefs.getString(PREF, null)?.let { stored ->
-    runCatching {
-      val bytes = Base64.decode(stored, Base64.NO_WRAP)
-      val cipher = Cipher.getInstance(AES_GCM).apply { init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes, 0, 12)) }
-      val (phone, token) = String(cipher.doFinal(bytes, 12, bytes.size - 12)).split('\n')
-      Account(phone, token)
-    }.getOrNull()
+class AccountCacheStore(private val prefs: SharedPreferences) : AccountCache {
+  override fun read(): CachedAccount? = prefs.getString(PREF_ACCOUNT_CACHE, null)?.let { stored ->
+    runCatching { wire.decodeFromString<CachedAccount>(stored) }.getOrNull()
   }
 
-  fun set(account: Account?) {
-    if (account == null) return prefs.edit().remove(PREF).apply()
-    val cipher = Cipher.getInstance(AES_GCM).apply { init(Cipher.ENCRYPT_MODE, key()) }
-    val sealed = cipher.iv + cipher.doFinal("${account.phone}\n${account.token}".toByteArray())
-    prefs.edit().putString(PREF, Base64.encodeToString(sealed, Base64.NO_WRAP)).apply()
+  override fun write(account: CachedAccount?) {
+    val edit = prefs.edit()
+    if (account == null) edit.remove(PREF_ACCOUNT_CACHE).commit()
+    else edit.putString(PREF_ACCOUNT_CACHE, wire.encodeToString(account)).commit()
   }
 
-  private fun key(): SecretKey {
-    val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-    (store.getKey(ALIAS, null) as SecretKey?)?.let { return it }
-    val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-      .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-      .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-      .build()
-    return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply { init(spec) }.generateKey()
+  override fun clearLegacy(): Boolean {
+    val legacy = prefs.contains(LEGACY_ACCOUNT)
+    if (legacy) {
+      runCatching {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (store.containsAlias(LEGACY_ALIAS)) store.deleteEntry(LEGACY_ALIAS)
+      }
+      prefs.edit().remove(LEGACY_ACCOUNT).remove(PREF_NICKNAME).remove(PREF_AVATAR).remove(PREF_ACCOUNT_CACHE).commit()
+      return true
+    }
+    // Old display cache keys are not used any more; the current account cache stays.
+    if (prefs.contains(PREF_NICKNAME) || prefs.contains(PREF_AVATAR)) {
+      prefs.edit().remove(PREF_NICKNAME).remove(PREF_AVATAR).commit()
+    }
+    return false
   }
 
   private companion object {
-    const val PREF = "account"
-    const val ALIAS = "account"
-    const val AES_GCM = "AES/GCM/NoPadding"
+    const val PREF_ACCOUNT_CACHE = "account_cache"
+    /** The pre-Polaris AccountStore's encrypted phone + token, and its Keystore key alias. */
+    const val LEGACY_ACCOUNT = "account"
+    const val LEGACY_ALIAS = "account"
   }
 }

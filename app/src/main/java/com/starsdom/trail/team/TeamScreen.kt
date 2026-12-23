@@ -96,6 +96,7 @@ fun TeamJoinScreen(
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
+  val pendingSignIn = remember { PendingSignIn() }
   // 建队 ("") or 加入 (its code) in flight (C4-08: the spinner on the button tapped, #149), and what went wrong last with 重试.
   var busy by remember { mutableStateOf<String?>(null) }
   var note by remember { mutableStateOf<String?>(null) }
@@ -116,9 +117,7 @@ fun TeamJoinScreen(
     }
   }
   LaunchedEffect(pending, loggedIn) {
-    val p = pending ?: return@LaunchedEffect
-    if (!loggedIn) return@LaunchedEffect
-    onPendingTaken()
+    val p = pendingSignIn.claim(pending, loggedIn, onPendingTaken) ?: return@LaunchedEffect
     go(p.ifEmpty { null })
   }
   val creating = busy == ""
@@ -164,8 +163,8 @@ fun TeamJoinScreen(
     CodeCells(code, { code = it.filter(Char::isDigit).take(4); typed = true }, missing, Modifier.padding(top = Space.M).align(Alignment.CenterHorizontally).focusRequester(focus))
     if (missing) Text(stringResource(R.string.reason_no_team), Modifier.padding(top = Space.XS).align(Alignment.CenterHorizontally), MaterialTheme.colorScheme.error)
     lookupError?.let { PageError(it, { tries++ }, Modifier.padding(top = Space.XS)) }
-    // Filled from the clipboard while logged out: 加入 asks for the login.
-    if (code.length == 4 && !loggedIn) BusyButton(stringResource(R.string.join), primary = true, busy = false) { onNeedLogin(null) }
+    // Filled from the clipboard while logged out: 加入 asks for the login, then carries the code out once.
+    if (code.length == 4 && !loggedIn) BusyButton(stringResource(R.string.join), primary = true, busy = false) { onNeedLogin(code) }
     if (code.length == 4 && loggedIn && card == null && !missing && lookupError == null) Spinner(Modifier.padding(top = Space.M).align(Alignment.CenterHorizontally))
     card?.let { c ->
       Row(Modifier.fillMaxWidth().padding(top = Space.M), verticalAlignment = Alignment.CenterVertically) {
@@ -181,6 +180,26 @@ fun TeamJoinScreen(
     Text(stringResource(R.string.or), Modifier.padding(top = Space.L).align(Alignment.CenterHorizontally), MaterialTheme.colorScheme.onSurfaceVariant)
     BusyButton(stringResource(R.string.create_team), primary = false, creating) { if (!joining && !creating) go(null) }
     note?.let { PageError(it, onRetry, Modifier.padding(top = 12.dp)) }
+  }
+}
+
+/**
+ * The 建队 ("") or 加入 (its code) left for sign-in (04's account): carried out once, only once the account is there,
+ * and never when the login was cancelled.
+ */
+internal class PendingSignIn {
+  private var claimed: String? = null
+
+  /** Claims [pending] as the action to carry out now, clearing it through [onTaken]; null if none, not signed in, or already claimed. */
+  fun claim(pending: String?, loggedIn: Boolean, onTaken: () -> Unit): String? {
+    if (pending == null) {
+      claimed = null
+      return null
+    }
+    if (!loggedIn || claimed == pending) return null
+    claimed = pending
+    onTaken()
+    return pending
   }
 }
 

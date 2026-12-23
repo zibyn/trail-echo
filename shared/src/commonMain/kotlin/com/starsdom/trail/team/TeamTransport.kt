@@ -13,7 +13,6 @@ import com.starsdom.trail.net.model.TeamRequestDto
 import com.starsdom.trail.net.wire
 import io.ktor.client.plugins.onUpload
 import io.ktor.client.plugins.websocket.webSocket
-import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.parameter
 import io.ktor.client.statement.bodyAsBytes
 import io.ktor.client.statement.bodyAsText
@@ -85,8 +84,9 @@ class HttpTeamTransport(private val api: BaseApi, private val io: CoroutineDispa
   override suspend fun postMessage(account: Account, team: Long, message: String) =
     call { postTeamMessage(id = team, messageRequestDto = wire.decodeFromString(message), block = account.auth()).body().toMessage() }
   override suspend fun uploadImage(account: Account, team: Long, jpeg: ByteArray, progress: (Float) -> Unit) = call {
+    val auth = account.auth()
     postTeamImage(id = team, string = jpeg, bodyType = typeInfo<ByteArray>()) {
-      bearerAuth(account.token)
+      auth()
       onUpload { sent, total -> progress(sent.toFloat() / (total ?: jpeg.size.toLong())) }
     }.body().image
   }
@@ -105,11 +105,12 @@ class HttpTeamTransport(private val api: BaseApi, private val io: CoroutineDispa
   override fun live(account: Account, team: Long, after: Long): Flow<Live> = channelFlow {
     var opened = false
     try {
+      val auth = account.auth()
       api.client.httpClient.webSocket({
         url.takeFrom(api.client.buildUrl("/teams/{id}/live", mapOf("id" to team.toString())))
         url.protocol = if (url.protocol == URLProtocol.HTTPS) URLProtocol.WSS else URLProtocol.WS
         parameter("after", after)
-        bearerAuth(account.token)
+        auth()
       }) {
         opened = true
         send(Live.Open)

@@ -1,6 +1,7 @@
 package com.starsdom.trail.net
 
 import com.starsdom.trail.OfflineError
+import com.starsdom.trail.account.Account
 import com.starsdom.trail.retryable
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.MockRequestHandleScope
@@ -8,6 +9,7 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.client.network.sockets.ConnectTimeoutException
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.HttpResponseData
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import java.net.SocketException
@@ -31,6 +33,16 @@ class TrailClientTest {
     respond(body, status, headersOf("Content-Type", "application/json"))
 
   private suspend fun failure(block: suspend () -> Unit) = (runCatching { block() }.exceptionOrNull() as OfflineError).code
+
+  // Public calls carry no credentials; protected ones carry only the account they were given.
+  @Test fun onlyProtectedRequestsCarryTheAccountsBearer() = runTest {
+    client { json("""{"version":"7"}""") }.getOfflineVersion()
+    assertEquals(null, requests.last().headers["Authorization"])
+    val account = Account(id = 1, environment = "test", generation = 1) { "tok" }
+    client { json("""{}""") }.getMe(block = account.auth())
+    assertEquals("http://x/v1/me", requests.last().url.toString())
+    assertEquals("Bearer tok", requests.last().headers["Authorization"])
+  }
 
   @Test fun everyRequestCarriesTheDeviceIdAndVersion() = runTest {
     assertEquals("7", client { json("""{"version":"7"}""") }.getOfflineVersion().body().version)
@@ -76,13 +88,16 @@ class TrailClientTest {
   }
 
   @Test fun aPostIsNotSentTwice() = runTest {
-    assertEquals("offline", failure { client { throw SocketException("Connection reset") }.postAuthLogout() })
+    assertEquals("offline", failure { client { throw SocketException("Connection reset") }.postMe() })
     assertEquals(1, requests.size)
+    assertEquals(HttpMethod.Post, requests.single().method)
+    assertEquals("http://x/v1/me", requests.single().url.toString())
   }
 
   @Test fun anIdempotentPostGoesOnceMore() = runTest {
-    failure { client { throw SocketException("Connection reset") }.postAuthLogout { idempotent() } }
+    failure { client { throw SocketException("Connection reset") }.postMe { idempotent() } }
     assertEquals(2, requests.size)
+    assertTrue(requests.all { it.method == HttpMethod.Post && it.url.toString() == "http://x/v1/me" })
   }
 
   @Test fun noNetworkIsNotRetried() = runTest {

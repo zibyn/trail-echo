@@ -11,6 +11,10 @@ jobs:
     runs-on: ubuntu-latest
     # The signing secrets live only here; the environment lets only v* tags in.
     environment: release
+    env:
+      # Public build parameters only (repository variables, not secrets): embedded in the APK.
+      POLARIS_ISSUER: ${{ vars.POLARIS_ISSUER }}
+      POLARIS_CLIENT_ID: ${{ vars.POLARIS_CLIENT_ID }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,6 +31,7 @@ jobs:
           path: app/src/main/assets/fonts
           key: glyphs-noto-sans-${{ hashFiles('scripts/fetch-glyphs.sh') }}
       - run: scripts/fetch-glyphs.sh
+      - run: scripts/fetch-polaris.sh
       - name: Signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -36,6 +41,8 @@ jobs:
           # app/build.gradle.kts reads it; .properties escapes \. PKCS12: the key password is the store password.
           p=${KEYSTORE_PASSWORD//\\/\\\\}
           printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=starsdom\nkeyPassword=%s\n' "$RUNNER_TEMP/release.keystore" "$p" "$p" > keystore.properties
+      - name: Check public build parameters
+        run: test -n "$POLARIS_ISSUER" && test -n "$POLARIS_CLIENT_ID"
       - run: ./gradlew :app:assembleRelease
       - name: Publish
         env:

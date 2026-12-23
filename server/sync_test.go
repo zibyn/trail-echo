@@ -28,14 +28,15 @@ func syncServer(t *testing.T) (http.Handler, *pgxpool.Pool, *cloud, *teams) {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
-	if _, err := db.Exec(context.Background(), "DROP TABLE IF EXISTS public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE; DROP SEQUENCE IF EXISTS sync_rev;"+usersSchema+teamsSchema+syncSchema+publicTracksSchema); err != nil {
+	if _, err := db.Exec(context.Background(), "DROP TABLE IF EXISTS polaris_webhook_events, pending_media_deletions, polaris_approved_sids, polaris_deletions, public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE; DROP SEQUENCE IF EXISTS sync_rev;"+usersSchema+teamsSchema+syncSchema+publicTracksSchema+`
+		-- Legacy database as it exists before finalize: DeleteMe must still cascade to it.
+		CREATE TABLE sessions (token_hash bytea PRIMARY KEY, user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE, created_at timestamptz NOT NULL DEFAULT now());`); err != nil {
 		t.Fatal(err)
 	}
-	sms := &aliyunSMS{endpoint: (&fakeAliyun{}).serve(t).URL, keyID: "ID", secret: "S", signName: "x", template: "1", client: http.DefaultClient}
 	dir := t.TempDir()
 	tm := newTeams(pgTeams{db}, dir)
 	cl := newCloud(db, dir, 1<<30)
-	return withMiddleware(routes(1, okDB, nil, nil, nil, nil, newAccounts(sms, pgUsers{db}), tm, cl), 1), db, cl, tm
+	return withMiddleware(routes(1, okDB, nil, nil, nil, nil, newAccounts(testPolarisAuth(t), pgUsers{db}), tm, cl), 1), db, cl, tm
 }
 
 func pull(t *testing.T, h http.Handler, token string, after int64) api.Sync {
@@ -229,10 +230,12 @@ func TestPhotosQuotaAndReplace(t *testing.T) {
 func TestDeleteAccountLeavesNothing(t *testing.T) {
 	h, db, cl, tm := syncServer(t)
 	a, b := login(t, h, "13800138000"), login(t, h, "13900139000")
+	a2 := login(t, h, "13800138000") // the same account on a second phone
+	oldID := me(t, h, a).Id
 	w := do(h, "POST", "/v1/sync/photos", a, string(testJPEG(t, 400, 300)))
 	var p api.Photo
 	json.Unmarshal(w.Body.Bytes(), &p)
-	push(t, h, a, `{"tracks":[`+newTrack+`],"groups":[{"id":"`+groupID+`","name":"g"}],"waypoints":[{"id":"`+wptID+`","time":1,"lat":34,"lon":108,"photo":"`+p.Photo+`"}]}`)
+	push(t, h, a, `{"tracks":[`+strings.Replace(newTrack, `"planned":false`, `"planned":false,"public":true`, 1)+`],"groups":[{"id":"`+groupID+`","name":"g"}],"waypoints":[{"id":"`+wptID+`","time":1,"lat":34,"lon":108,"photo":"`+p.Photo+`"}]}`)
 	team := teamOf(t, do(h, "POST", "/v1/teams", a, `{}`))
 	do(h, "POST", "/v1/teams/join", b, `{"code":"`+team.Code+`"}`)
 	do(h, "POST", path(team, "/positions"), a, `{"positions":[{"time":100,"lat":34,"lon":108}]}`)
@@ -250,12 +253,27 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 	if w := do(h, "GET", "/v1/me", a, ""); w.Code != 401 {
 		t.Fatalf("token after delete: %d", w.Code)
 	}
+	for _, tok := range []string{a, a2} {
+		for _, c := range []struct{ method, path, body string }{
+			{"GET", "/v1/me", ""},
+			{"GET", "/v1/sync", ""},
+			{"POST", "/v1/sync", `{"tracks":[` + newTrack + `],"waypoints":[]}`},
+			{"POST", "/v1/teams", `{}`},
+			{"PUT", "/v1/me/nickname", `{"nickname":"旧设备"}`},
+			{"DELETE", "/v1/me", ""},
+		} {
+			if w := do(h, c.method, c.path, tok, c.body); w.Code != 401 || !strings.Contains(w.Body.String(), `"account_deleted"`) {
+				t.Errorf("deleted token %s %s: %d %s", c.method, c.path, w.Code, w.Body)
+			}
+		}
+	}
 	for _, q := range []string{
-		"SELECT count(*) FROM users WHERE phone = '13800138000'",
+		"SELECT count(*) FROM users WHERE polaris_sub = '13800138000'",
 		"SELECT count(*) FROM sessions WHERE user_id = 1",
 		"SELECT count(*) FROM sync_tracks WHERE user_id = 1",
 		"SELECT count(*) FROM sync_waypoints WHERE user_id = 1",
 		"SELECT count(*) FROM sync_groups WHERE user_id = 1",
+		"SELECT count(*) FROM public_tracks WHERE user_id = 1",
 		"SELECT count(*) FROM sync_photos WHERE user_id = 1",
 		"SELECT count(*) FROM team_members WHERE user_id = 1",
 		"SELECT count(*) FROM team_positions WHERE user_id = 1",
@@ -288,9 +306,16 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 	if len(got.Members) != 1 || got.Ended {
 		t.Fatalf("team: %+v", got)
 	}
-	// The number can sign up again, as a new account with nothing synced.
-	if s := pull(t, h, login(t, h, "13800138000"), 0); len(s.Tracks)+len(s.Waypoints) != 0 {
+	// A fresh Polaris subject gets a new empty account with nothing synced; the old tokens still see nothing.
+	re := login(t, h, "13700137000")
+	if got := me(t, h, re); got.Id == oldID {
+		t.Fatalf("reused account id %d", got.Id)
+	}
+	if s := pull(t, h, re, 0); len(s.Tracks)+len(s.Waypoints) != 0 {
 		t.Fatalf("new account: %+v", s)
+	}
+	if w := do(h, "GET", "/v1/me", a2, ""); w.Code != 401 {
+		t.Fatalf("old credential after a new account opened: %d", w.Code)
 	}
 }
 

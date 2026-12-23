@@ -6,7 +6,9 @@
 
 ```sh
 scripts/fetch-glyphs.sh          # CJK Noto Sans glyphs → app assets (~34 MB, gitignored)
-./gradlew :shared:testAndroidHostTest :app:testDebugUnitTest :app:assembleDebug  # :shared generates the API client from server/openapi.yaml (ADR 0016); Gradle fetches the JDK 21 its daemon needs
+scripts/fetch-polaris.sh         # pinned Polaris SDK source → build/polaris (gitignored); Gradle composes its sdk/kmp in place of com.zibyn.polaris:polaris:0.1.0
+POLARIS_ISSUER=https://auth.example.com POLARIS_CLIENT_ID=trail-echo-android \
+  ./gradlew :shared:testAndroidHostTest :app:testDebugUnitTest :app:assembleDebug  # :shared generates the API client from server/openapi.yaml (ADR 0016); Gradle fetches the JDK 21 its daemon needs
 scripts/build-apk.sh             # signed release APK → build/trail-echo-<commit>.apk, for your own phone (wizard; signs with ~/Data/andorid/starsdom-release.keystore)
 git tag v1.2.3 && git push origin v1.2.3   # release: .github/workflows/release.yml builds, signs and publishes it (CONTRIBUTING.md, ADR 0013)
 scripts/build-data.sh            # offline data + glyphs (tens of GB; BBOX=… for a small area) — see 数据 below
@@ -14,6 +16,32 @@ scripts/push-data.sh             # the data files → device (or copy them into 
 scripts/perf-sample.py > perf.gpx # 1000 标注 + 20k-point 轨迹 (drawn capped at 5000) for the on-device smoothness check (#36); open it with the app
 (cd server && go generate ./... && go test ./...)  # API (Go): edit server/openapi.yaml first, api/ is generated (ADR 0004); deploy: deploy/README.md
 (cd scripts/style-lint && npm ci && npm test && npm run lint) # MapLibre style check (also in CI)
+```
+
+`scripts/fetch-polaris.sh` fetches the pinned Polaris commit into `build/polaris`; the build never reads a neighbouring Polaris checkout. Running Gradle before the script fails with a message to run it. The APK's public build parameters are `-PstarsApiUrl`、`-PpolarisIssuer` / `POLARIS_ISSUER` and `-PpolarisClientId` / `POLARIS_CLIENT_ID`: these are public identifiers embedded in the APK (see [deploy/README.md](../deploy/README.md#按环境登记-polaris)); webhook/migration/third-party secrets never enter the app or build config. `scripts/build-apk.sh` also prompts for the two Polaris identifiers when they are unset.
+
+服务端测试里的账号、同步和队伍用例会清空并重建表，必须指向一次性 PostGIS（`TEST_DATABASE_URL` 未设置时这些用例跳过）。不要把它指向开发库；CI 的 `server` job 用同样的临时容器运行：
+
+```sh
+# 启动一次性 PostGIS（不挂数据卷，停止即删）
+docker run -d --rm --name trail-echo-test-postgis \
+  -e POSTGRES_DB=trail_echo_test -e POSTGRES_USER=test -e POSTGRES_PASSWORD=test \
+  -p 127.0.0.1:55432:5432 postgis/postgis:17-3.5
+until docker exec trail-echo-test-postgis pg_isready -U test -d trail_echo_test; do sleep 1; done
+
+export TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/trail_echo_test?sslmode=disable'
+(cd server && go generate ./... && go vet ./... && TEST_DATABASE_URL="${TEST_DATABASE_URL:?}" go test -count=1 -v ./...)
+
+# 本地跑 API 时需带 Polaris 身份配置（以及 S3_*、IMAGES_DIR 等，见 deploy/compose.yaml）；测试可用可控 issuer。
+# 迁移工具与切换演练见 deploy/polaris-migration.md; 测试队伍用受控测试用户的短期 Polaris 令牌:
+#   POLARIS_ACCESS_TOKEN=... scripts/fake-teammate.py - --create --client-version <测试 APK 的 versionCode>
+
+# 并行任务各自建库（避免共用会互相清表的库；例如 task2）
+docker exec trail-echo-test-postgis createdb -U test trail_echo_task2
+export TEST_DATABASE_URL='postgres://test:test@127.0.0.1:55432/trail_echo_task2?sslmode=disable'
+
+# 释放（容器已用 --rm，停止即删除）
+docker stop trail-echo-test-postgis
 ```
 
 ## 数据

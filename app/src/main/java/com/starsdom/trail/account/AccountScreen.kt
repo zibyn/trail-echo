@@ -6,7 +6,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.layout.Column
@@ -43,12 +45,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.starsdom.trail.R
 import com.starsdom.trail.errorCode
 import com.starsdom.trail.map.Switch
 import com.starsdom.trail.track.ActionSheet
+import com.starsdom.trail.track.SyncConsentReason
+import com.starsdom.trail.track.SyncUploadScope
 import com.starsdom.trail.ui.BackTitle
 import com.starsdom.trail.ui.Button
 import com.starsdom.trail.ui.Icon
@@ -60,15 +66,17 @@ import com.starsdom.trail.ui.Spinner
 import com.starsdom.trail.ui.TapAgain
 import com.starsdom.trail.ui.errorText
 import com.starsdom.trail.ui.reasonOf
+import com.zibyn.polaris.SignInStep
+import com.zibyn.polaris.Terms
+import com.zibyn.polaris.TwoFactorMethod
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 登录 (§2.12, ux-v3 §8.6 第 5 条) by texted code, or, logged in, 账号 (§8.6 第 7 条): the 头像, 昵称 ›, the number,
- * 同步, 照片只在 Wi-Fi 下上传, 退出登录 and 注销账号. [sendCode], [login], [saveNickname] and [deleteAccount] run off the
- * main thread and throw [OfflineError] with the server's code.
+ * 登录 (§2.12, ux-v3 §8.6 第 5 条) by native +86 SMS through Polaris, or, logged in, 账号 (§8.6 第 7 条): the 头像,
+ * 昵称 ›, the login number, 同步, 照片只在 Wi-Fi 下上传, 退出登录 and 注销账号.
  */
 @Composable
 fun AccountScreen(
@@ -85,13 +93,14 @@ fun AccountScreen(
   onBack: () -> Unit,
   /** Opened by the 队伍页: the reason given says so (C4-18). */
   forTeam: Boolean,
-  sendCode: suspend (String) -> Unit,
-  login: suspend (String, String) -> Account,
+  signIn: PolarisSignIn,
   onLogin: (Account) -> Unit,
   /** In a team now: 退出登录 says it leaves that too (C6-43). */
   inTeam: Boolean,
   onLogout: () -> Unit,
   sync: Boolean,
+  /** Sync is waiting for the user to confirm this account and the upload scope. */
+  syncNeedsConsent: Boolean,
   /** When 同步 last went through (HH:mm), if ever. */
   lastSync: String?,
   onSync: (Boolean) -> Unit,
@@ -108,7 +117,7 @@ fun AccountScreen(
     // C6-18, C6-32: 「← 登录」 / 「← 账号」.
     BackTitle(stringResource(if (account == null) R.string.login_title else R.string.account_title), onBack)
     OfflineStatus(online)
-    if (account == null) return@Page LoginForm(forTeam, sendCode, login, onLogin)
+    if (account == null) return@Page LoginForm(forTeam, signIn, onLogin)
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
       // C6-33: none yet opens the picker straight away; one there asks 换一张 / 不用头像.
       var menu by remember { mutableStateOf(false) }
@@ -126,8 +135,9 @@ fun AccountScreen(
         }
       }
       ValueRow(stringResource(R.string.nickname), nickname.orEmpty(), onClick = { editing = true })
-      ValueRow(stringResource(R.string.phone), maskedPhone(account.phone))
+      account.maskedPhone?.let { ValueRow(stringResource(R.string.phone), it) }
       Switch(stringResource(R.string.sync), sync) { onSync(!sync) }
+      if (syncNeedsConsent && !sync) Text(stringResource(R.string.sync_consent_needed), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
       if (sync && lastSync != null) Text(stringResource(R.string.last_sync, lastSync), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
       Switch(stringResource(R.string.photos_wifi_only), !mobilePhotos) { onMobilePhotos(!mobilePhotos) }
       // C6-43: 再点一次; the 后果 above it (R10).
@@ -153,86 +163,477 @@ fun AccountScreen(
 }
 
 /**
- * 登录 (C6-19…30): +86 before the number; 获取验证码 spins, then counts down, then offers 重新获取; the 6th digit of the
- * code logs in by itself, a spinner where a button would be. What went wrong is said under where it went wrong.
+ * Before sync may upload local data under a target account: say which account it is and what will go up, and let the
+ * user cancel without touching local data.
  */
 @Composable
-private fun ColumnScope.LoginForm(forTeam: Boolean, sendCode: suspend (String) -> Unit, login: suspend (String, String) -> Account, onLogin: (Account) -> Unit) {
+fun SyncConsentSheet(account: Account, reason: SyncConsentReason, upload: SyncUploadScope, onConfirm: () -> Unit, onCancel: () -> Unit, modifier: Modifier) {
+  val target = listOfNotNull(account.nickname?.takeIf { it.isNotEmpty() }, account.maskedPhone).joinToString(" · ").ifEmpty { "#${account.id}" }
+  val why = when (reason) {
+    SyncConsentReason.LegacyPhone -> R.string.sync_consent_reason_legacy
+    SyncConsentReason.DifferentAccount -> R.string.sync_consent_reason_different
+    SyncConsentReason.DeletedAccount -> R.string.sync_consent_reason_deleted
+    SyncConsentReason.UnknownOwner -> R.string.sync_consent_reason_unknown
+  }
+  ActionSheet(stringResource(R.string.sync_consent_title), modifier, onCancel, stringResource(R.string.sync_consent_confirm), onConfirm = onConfirm) {
+    Text(stringResource(R.string.sync_consent_target, target), style = MaterialTheme.typography.bodyLarge)
+    Text(stringResource(why), Modifier.padding(top = Space.XS), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+    Text(stringResource(R.string.sync_consent_scope, upload.tracks, upload.waypoints, upload.photos, upload.groups), Modifier.padding(top = Space.XS), style = MaterialTheme.typography.bodyMedium)
+    Text(stringResource(R.string.sync_consent_public), Modifier.padding(top = Space.XXS), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+  }
+}
+
+private enum class CodeKind { Login, BindPhone, TwoFactor }
+
+/**
+ * 登录 (C6-19…30): +86 before the number; terms links with consent; 获取验证码 spins, then counts down, then offers
+ * 重新获取; the 6th digit of the code logs in by itself. Polaris steps follow their SignInStep; the challenge stays in
+ * memory, so resending, changing the number or cancelling makes the old result unusable.
+ */
+@Composable
+private fun ColumnScope.LoginForm(forTeam: Boolean, signIn: PolarisSignIn, onLogin: (Account) -> Unit) {
   val scope = rememberCoroutineScope()
+  val context = LocalContext.current
+  val uri = LocalUriHandler.current
   val codeFocus = remember { FocusRequester() }
+  val passkeysAvailable = remember { signIn.passkeysAvailable() }
   var phone by rememberSaveable { mutableStateOf("") }
+  var bindPhone by rememberSaveable { mutableStateOf("") }
   var code by rememberSaveable { mutableStateOf("") }
+  var totp by rememberSaveable { mutableStateOf("") }
+  var recovery by remember { mutableStateOf("") }
+  var password by remember { mutableStateOf("") }
   var sending by remember { mutableStateOf(false) }
-  var loggingIn by remember { mutableStateOf(false) }
+  var busy by remember { mutableStateOf(false) }
   var sent by rememberSaveable { mutableStateOf(false) }
-  // A failure: what it says and whether 重试 comes with it ([loginError]); under the number when 获取验证码 failed.
+  var wait by rememberSaveable { mutableIntStateOf(0) }
   var error by remember { mutableStateOf<Pair<Int, Boolean>?>(null) }
   var errorOnSend by remember { mutableStateOf(false) }
-  // Seconds until another code may be asked for (the server allows one a minute).
-  var wait by rememberSaveable { mutableIntStateOf(0) }
+  var terms by remember { mutableStateOf<Terms?>(null) }
+  var termsError by remember { mutableStateOf<String?>(null) }
+  var termsTries by remember { mutableIntStateOf(0) }
+  var accepted by rememberSaveable { mutableStateOf(false) }
+  var state by remember { mutableStateOf<SignInState?>(null) }
+  var awaiting by remember { mutableStateOf<CodeKind?>(null) }
+  var twoFactorMethod by remember { mutableStateOf<TwoFactorMethod?>(null) }
+  var chosen by remember { mutableStateOf<TwoFactorMethod?>(null) }
+  var showRecovery by remember { mutableStateOf(false) }
+  var sentPhone by remember { mutableStateOf<String?>(null) }
+  var sentBindPhone by remember { mutableStateOf<String?>(null) }
+  var retryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+  LaunchedEffect(termsTries) {
+    runCatching { withContext(Dispatchers.IO) { signIn.terms() } }
+      .onSuccess { terms = it; termsError = null }
+      .onFailure { termsError = it.errorCode }
+  }
   LaunchedEffect(wait) { if (wait > 0) { delay(1000); wait-- } }
+
+  fun resetChallenge() {
+    state = null
+    awaiting = null
+    twoFactorMethod = null
+    chosen = null
+    code = ""
+    totp = ""
+    recovery = ""
+    password = ""
+    sent = false
+    sentPhone = null
+    sentBindPhone = null
+    wait = 0
+    error = null
+    errorOnSend = false
+    showRecovery = false
+    retryAction = null
+    scope.launch { withContext(Dispatchers.IO) { runCatching { signIn.cancel() } } }
+  }
+
   fun fail(onSend: Boolean, e: Throwable) {
-    error = loginError(e.errorCode, onSend)
+    val c = e.errorCode
+    if (c == "passkey_cancelled") return
+    if (c == "invalid_session") {
+      // The server ended the challenge: start over, and show the failure under the phone.
+      resetChallenge()
+      error = loginError(c, true)
+      errorOnSend = true
+      return
+    }
+    error = loginError(c, onSend)
     errorOnSend = onSend
-    // A wrong code goes, so typing the right one logs in again by itself.
-    if (e.errorCode == "wrong_code") code = ""
+    if (c == "wrong_code") { code = ""; totp = ""; recovery = "" }
   }
-  /** The number as the server takes it; not one, C6-24 under it. */
-  fun phoneOrSay() = mainlandPhone(phone).also { if (it == null) { error = R.string.reason_phone to false; errorOnSend = true } }
-  fun send() {
-    val p = phoneOrSay() ?: return
-    if (sending || wait > 0) return
-    sending = true
+
+  fun handle(result: SignInState, kind: CodeKind? = null) {
+    when (result) {
+      SignInState.CodeSent -> {
+        awaiting = kind ?: CodeKind.Login
+        if (awaiting == CodeKind.Login) sentPhone = mainlandPhone(phone)
+        if (awaiting == CodeKind.BindPhone) sentBindPhone = mainlandPhone(bindPhone)
+        sent = true
+        wait = 60
+        code = ""
+        error = null
+        errorOnSend = false
+        codeFocus.requestFocus()
+      }
+      is SignInState.Step -> {
+        state = result
+        awaiting = null
+        chosen = null
+        code = ""
+        totp = ""
+        recovery = ""
+        password = ""
+        sent = false
+        sentPhone = null
+        sentBindPhone = null
+        wait = 0
+        error = null
+        errorOnSend = false
+        showRecovery = result.step is SignInStep.PasskeyRequired && !passkeysAvailable
+      }
+      is SignInState.SignedIn -> onLogin(result.account)
+      is SignInState.ProvisionFailed -> {
+        state = result
+        awaiting = null
+        error = null
+      }
+    }
+  }
+
+  fun runOp(onSend: Boolean, kind: CodeKind? = null, retry: (() -> Unit)? = null, block: suspend () -> SignInState) {
+    if (sending || busy) return
+    if (onSend) sending = true else busy = true
     error = null
+    retryAction = retry
     scope.launch {
-      runCatching { withContext(Dispatchers.IO) { sendCode(p) } }
-        .onSuccess { sent = true; wait = 60; codeFocus.requestFocus() }.onFailure { fail(true, it) }
+      runCatching { withContext(Dispatchers.IO) { block() } }
+        .onSuccess { handle(it, kind) }
+        .onFailure { fail(onSend, it) }
       sending = false
+      busy = false
     }
   }
-  fun submit() {
+
+  fun phoneOrSay(): String? = mainlandPhone(phone).also {
+    if (it == null) { error = R.string.reason_phone to false; errorOnSend = true }
+  }
+
+  fun startCode() {
     val p = phoneOrSay() ?: return
-    if (code.length < 6 || loggingIn) return
-    loggingIn = true
-    error = null
-    scope.launch {
-      runCatching { withContext(Dispatchers.IO) { login(p, code) } }.onSuccess(onLogin).onFailure { fail(false, it) }
-      loggingIn = false
+    val t = terms ?: return
+    if (!accepted || sending || wait > 0) return
+    runOp(true, CodeKind.Login, retry = { startCode() }) { signIn.sendCode(p, t.version) }
+  }
+
+  fun sendBindCode() {
+    val p = mainlandPhone(bindPhone)
+    if (p == null) { error = R.string.reason_phone to false; errorOnSend = true; return }
+    if (sending || wait > 0) return
+    runOp(true, CodeKind.BindPhone, retry = { sendBindCode() }) { signIn.sendPhoneCode(p) }
+  }
+
+  fun sendSecondFactor(method: TwoFactorMethod) {
+    if (sending || wait > 0) return
+    twoFactorMethod = method
+    chosen = method
+    runOp(true, CodeKind.TwoFactor, retry = { sendSecondFactor(method) }) { signIn.sendTwoFactorCode(method) }
+  }
+
+  fun resend() {
+    if (sending || wait > 0) return
+    when (awaiting) {
+      CodeKind.Login -> startCode()
+      CodeKind.BindPhone -> sendBindCode()
+      CodeKind.TwoFactor -> twoFactorMethod?.let(::sendSecondFactor)
+      null -> {}
     }
   }
-  @Composable fun ErrorHere(onSend: Boolean) = error?.takeIf { errorOnSend == onSend }?.let { (text, retry) ->
-    PageError(stringResource(text), if (retry) { { if (onSend) send() else submit() } } else null, Modifier.padding(top = Space.XXS))
+
+  fun submitCode() {
+    val c = code.filter(Char::isDigit).take(6)
+    val kind = awaiting ?: return
+    if (c.length < 6 || busy) return
+    runOp(false, retry = { submitCode() }) {
+      when (kind) {
+        CodeKind.Login, CodeKind.BindPhone -> signIn.verifyCode(c)
+        CodeKind.TwoFactor -> if (twoFactorMethod == TwoFactorMethod.TOTP) signIn.verifyTotp(c) else signIn.verifyCode(c)
+      }
+    }
   }
+
+  fun submitTotp() {
+    val v = totp.filter(Char::isDigit).take(6)
+    if (v.length < 6 || busy) return
+    runOp(false, retry = { submitTotp() }) { signIn.verifyTotp(v) }
+  }
+
+  fun submitRecovery() {
+    val r = recovery.trim()
+    if (r.isEmpty() || busy) return
+    runOp(false, retry = { submitRecovery() }) { signIn.verifyRecoveryCode(r) }
+  }
+
+  fun submitPassword() {
+    if (password.isEmpty() || busy) return
+    runOp(false, retry = { submitPassword() }) { signIn.setPassword(password) }
+  }
+
+  fun verifyPasskey() {
+    runOp(false, retry = { verifyPasskey() }) { signIn.verifyPasskey() }
+  }
+
+  @Composable fun ErrorHere(onSend: Boolean) = error?.takeIf { errorOnSend == onSend }?.let { (text, retry) ->
+    PageError(stringResource(text), if (retry) retryAction else null, Modifier.padding(top = Space.XXS))
+  }
+
+  @Composable fun RecoveryEntry() {
+    if (!showRecovery) {
+      TextButton({ showRecovery = true }, enabled = !busy) { Text(stringResource(R.string.login_use_recovery)) }
+    } else {
+      OutlinedTextField(
+        recovery, { recovery = it; error = null }, Modifier.fillMaxWidth().padding(top = Space.XS), singleLine = true,
+        label = { Text(stringResource(R.string.login_recovery_hint)) },
+      )
+      OutlinedButton({ submitRecovery() }, Modifier.heightIn(min = 56.dp).padding(top = Space.XS), enabled = !busy && recovery.isNotBlank()) {
+        if (busy) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp) else Text(stringResource(R.string.login_recovery_submit))
+      }
+    }
+  }
+
+  @Composable fun TotpEntry() {
+    OutlinedTextField(
+      totp,
+      { typed ->
+        totp = typed.filter(Char::isDigit).take(6)
+        if (!errorOnSend) error = null
+        if (totp.length == 6) submitTotp()
+      },
+      Modifier.fillMaxWidth().padding(top = Space.XS), singleLine = true, enabled = !busy,
+      label = { Text(stringResource(R.string.login_totp_hint)) },
+      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+    )
+    OutlinedButton({ submitTotp() }, Modifier.heightIn(min = 56.dp).padding(top = Space.XS), enabled = !busy && totp.length == 6) {
+      if (busy) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp) else Text(stringResource(R.string.login_totp_submit))
+    }
+  }
+
+  @Composable fun CodeEntry() {
+    OutlinedTextField(
+      code,
+      { typed ->
+        code = typed.filter(Char::isDigit).take(6)
+        if (!errorOnSend) error = null
+        // C6-23: the 6th digit logs in; short of it, nothing to press (#149).
+        if (code.length == 6) submitCode()
+      },
+      Modifier.fillMaxWidth().padding(top = Space.XS).focusRequester(codeFocus), singleLine = true, enabled = !busy,
+      isError = !errorOnSend && error?.first == R.string.reason_code,
+      label = { Text(stringResource(R.string.code_hint)) },
+      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+    )
+    Row(Modifier.fillMaxWidth().padding(top = Space.XS), horizontalArrangement = Arrangement.End) {
+      OutlinedButton({ resend() }, Modifier.heightIn(min = 48.dp), enabled = wait == 0 && !sending) {
+        if (sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
+        else Text(if (wait > 0) stringResource(R.string.code_wait, wait) else stringResource(R.string.get_code_again))
+      }
+    }
+  }
+
   // C6-19, C4-18.
   Text(stringResource(if (forTeam) R.string.login_reason_team else R.string.login_reason), Modifier.padding(top = Space.XS), MaterialTheme.colorScheme.onSurfaceVariant)
-  Row(Modifier.fillMaxWidth().padding(top = Space.L), Arrangement.spacedBy(Space.XS), Alignment.CenterVertically) {
-    OutlinedTextField(
-      phone, { phone = it; if (errorOnSend) error = null }, Modifier.weight(1f), singleLine = true,
-      isError = errorOnSend && error?.first == R.string.reason_phone,
-      label = { Text(stringResource(R.string.phone)) }, leadingIcon = { Text("+86", Modifier.padding(start = Space.L)) },
-      keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-    )
-    OutlinedButton(::send, Modifier.heightIn(min = 56.dp), enabled = wait == 0 && !sending) {
-      if (sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
-      else Text(if (wait > 0) stringResource(R.string.code_wait, wait) else stringResource(if (sent) R.string.get_code_again else R.string.get_code))
+
+  val current = state
+  val step = (current as? SignInState.Step)?.step
+  when {
+    awaiting != null -> {
+      if (awaiting == CodeKind.BindPhone) {
+        OutlinedTextField(
+          bindPhone, { typed ->
+            bindPhone = typed
+            if (errorOnSend) error = null
+            // Changing the bound number makes the code/challenge in flight unusable.
+            if (awaiting == CodeKind.BindPhone && mainlandPhone(typed) != sentBindPhone) resetChallenge()
+          },
+          Modifier.fillMaxWidth().padding(top = Space.XS), singleLine = true,
+          label = { Text(stringResource(R.string.phone)) }, leadingIcon = { Text("+86", Modifier.padding(start = Space.L)) },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+        )
+      }
+      if (awaiting == CodeKind.Login) {
+        Row(Modifier.fillMaxWidth().padding(top = Space.L), Arrangement.spacedBy(Space.XS), Alignment.CenterVertically) {
+          OutlinedTextField(
+            phone, { typed ->
+              phone = typed
+              if (errorOnSend) error = null
+              // Changing the login number makes the old challenge unusable.
+              if (mainlandPhone(typed) != sentPhone) resetChallenge()
+            },
+            Modifier.weight(1f), singleLine = true,
+            isError = errorOnSend && error?.first == R.string.reason_phone,
+            label = { Text(stringResource(R.string.phone)) }, leadingIcon = { Text("+86", Modifier.padding(start = Space.L)) },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+          )
+          OutlinedButton({ resend() }, Modifier.heightIn(min = 56.dp), enabled = wait == 0 && !sending) {
+            if (sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
+            else Text(if (wait > 0) stringResource(R.string.code_wait, wait) else stringResource(R.string.get_code_again))
+          }
+        }
+      }
+      if (awaiting == CodeKind.TwoFactor) Text(stringResource(R.string.login_second_factor_title), Modifier.padding(top = Space.L))
+      ErrorHere(onSend = true)
+      CodeEntry()
+      ErrorHere(onSend = false)
+      if (busy) Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), contentAlignment = Alignment.Center) { Spinner() }
+    }
+    step is SignInStep.PhoneRequired -> {
+      Text(stringResource(R.string.login_bind_phone_title), Modifier.padding(top = Space.L))
+      Row(Modifier.fillMaxWidth().padding(top = Space.XS), Arrangement.spacedBy(Space.XS), Alignment.CenterVertically) {
+        OutlinedTextField(
+          bindPhone, { bindPhone = it; if (errorOnSend) error = null }, Modifier.weight(1f), singleLine = true,
+          label = { Text(stringResource(R.string.phone)) }, leadingIcon = { Text("+86", Modifier.padding(start = Space.L)) },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+        )
+        OutlinedButton(::sendBindCode, Modifier.heightIn(min = 56.dp), enabled = wait == 0 && !sending) {
+          if (sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
+          else Text(if (wait > 0) stringResource(R.string.code_wait, wait) else stringResource(R.string.get_code))
+        }
+      }
+      ErrorHere(onSend = true)
+      TextButton({ resetChallenge() }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+    }
+    step is SignInStep.PasswordRequired -> {
+      Text(stringResource(R.string.login_password_title), Modifier.padding(top = Space.L))
+      OutlinedTextField(
+        password, { password = it; error = null }, Modifier.fillMaxWidth().padding(top = Space.XS), singleLine = true,
+        label = { Text(stringResource(R.string.login_password_hint)) },
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+      )
+      OutlinedButton({ submitPassword() }, Modifier.heightIn(min = 56.dp).fillMaxWidth().padding(top = Space.XS), enabled = !busy && password.isNotEmpty()) {
+        if (busy) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp) else Text(stringResource(R.string.login_password_set))
+      }
+      ErrorHere(onSend = false)
+      TextButton({ resetChallenge() }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+    }
+    step is SignInStep.TotpRequired -> {
+      Text(stringResource(R.string.login_totp_title), Modifier.padding(top = Space.L))
+      TotpEntry()
+      ErrorHere(onSend = false)
+      RecoveryEntry()
+      ErrorHere(onSend = false)
+      TextButton({ resetChallenge() }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+    }
+    step is SignInStep.PasskeyRequired -> {
+      Text(stringResource(R.string.login_totp_title), Modifier.padding(top = Space.L))
+      if (passkeysAvailable) {
+        OutlinedButton(::verifyPasskey, Modifier.heightIn(min = 56.dp).fillMaxWidth().padding(top = Space.XS), enabled = !busy) {
+          if (busy) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp) else Text(stringResource(R.string.login_passkey_button))
+        }
+      }
+      ErrorHere(onSend = false)
+      RecoveryEntry()
+      ErrorHere(onSend = false)
+      TextButton({ resetChallenge() }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+    }
+    step is SignInStep.TwoFactorCodeRequired -> {
+      Text(stringResource(R.string.login_totp_title), Modifier.padding(top = Space.L))
+      OutlinedButton({ sendSecondFactor(step.method) }, Modifier.heightIn(min = 56.dp).fillMaxWidth().padding(top = Space.XS), enabled = !sending && wait == 0) {
+        if (sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
+        else Text(
+          if (wait > 0) stringResource(R.string.code_wait, wait)
+          else stringResource(if (step.method == TwoFactorMethod.EMAIL) R.string.login_second_factor_email else R.string.login_second_factor_sms),
+        )
+      }
+      ErrorHere(onSend = true)
+      RecoveryEntry()
+      ErrorHere(onSend = false)
+      TextButton({ resetChallenge() }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+    }
+    step is SignInStep.TwoFactorChoice -> {
+      Text(stringResource(R.string.login_choose_second_factor), Modifier.padding(top = Space.L))
+      if (chosen == TwoFactorMethod.TOTP || chosen == null && TwoFactorMethod.TOTP in step.methods) {
+        if (chosen == TwoFactorMethod.TOTP) TotpEntry()
+        else OutlinedButton({ chosen = TwoFactorMethod.TOTP }, Modifier.heightIn(min = 56.dp).fillMaxWidth().padding(top = Space.XS)) {
+          Text(stringResource(R.string.login_second_factor_totp))
+        }
+      }
+      if (TwoFactorMethod.PASSKEY in step.methods && passkeysAvailable) {
+        OutlinedButton(::verifyPasskey, Modifier.heightIn(min = 56.dp).fillMaxWidth().padding(top = Space.XS), enabled = !busy) {
+          if (busy) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp) else Text(stringResource(R.string.login_second_factor_passkey))
+        }
+      }
+      if (TwoFactorMethod.SMS in step.methods) {
+        OutlinedButton({ sendSecondFactor(TwoFactorMethod.SMS) }, Modifier.heightIn(min = 56.dp).fillMaxWidth().padding(top = Space.XS), enabled = !sending && wait == 0) {
+          if (sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
+          else Text(if (wait > 0) stringResource(R.string.code_wait, wait) else stringResource(R.string.login_second_factor_sms))
+        }
+      }
+      if (TwoFactorMethod.EMAIL in step.methods) {
+        OutlinedButton({ sendSecondFactor(TwoFactorMethod.EMAIL) }, Modifier.heightIn(min = 56.dp).fillMaxWidth().padding(top = Space.XS), enabled = !sending && wait == 0) {
+          if (sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
+          else Text(if (wait > 0) stringResource(R.string.code_wait, wait) else stringResource(R.string.login_second_factor_email))
+        }
+      }
+      ErrorHere(onSend = false)
+      ErrorHere(onSend = true)
+      RecoveryEntry()
+      ErrorHere(onSend = false)
+      TextButton({ resetChallenge() }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+    }
+    current is SignInState.ProvisionFailed -> {
+      val retryable = current.error.code != "reauth_required" && current.error.code != "account_deleted"
+      PageError(
+        context.errorText(R.string.result_login_failed, current.error.code),
+        if (!busy && retryable) ({ runOp(false) { signIn.retryProvision() } }) else null,
+        Modifier.padding(top = Space.L),
+      )
+      if (busy) Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), contentAlignment = Alignment.Center) { Spinner() }
+      TextButton({ resetChallenge() }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
+    }
+    else -> {
+      // Terms and consent, then the number and 获取验证码.
+      terms?.let { t ->
+        Row(Modifier.fillMaxWidth().padding(top = Space.L), verticalAlignment = Alignment.CenterVertically) {
+          Checkbox(accepted, { accepted = it }, enabled = !sending)
+          Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.login_terms_agree), style = MaterialTheme.typography.bodySmall)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              Text(
+                stringResource(R.string.login_terms_terms), Modifier.clickable(role = Role.Button) { runCatching { uri.openUri(t.termsUrl) } },
+                color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall,
+              )
+              Text(stringResource(R.string.login_terms_and), Modifier.padding(horizontal = Space.XXS), style = MaterialTheme.typography.bodySmall)
+              Text(
+                stringResource(R.string.login_terms_privacy), Modifier.clickable(role = Role.Button) { runCatching { uri.openUri(t.privacyUrl) } },
+                color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall,
+              )
+            }
+          }
+        }
+      } ?: termsError?.let { code ->
+        PageError(stringResource(reasonOf(code)), { termsTries++ }, Modifier.padding(top = Space.L))
+      }
+      Row(Modifier.fillMaxWidth().padding(top = Space.L), Arrangement.spacedBy(Space.XS), Alignment.CenterVertically) {
+        OutlinedTextField(
+          phone, { typed ->
+            phone = typed
+            if (errorOnSend) error = null
+          }, Modifier.weight(1f), singleLine = true,
+          isError = errorOnSend && error?.first == R.string.reason_phone,
+          label = { Text(stringResource(R.string.phone)) }, leadingIcon = { Text("+86", Modifier.padding(start = Space.L)) },
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+        )
+        OutlinedButton(::startCode, Modifier.heightIn(min = 56.dp), enabled = wait == 0 && !sending && terms != null && accepted) {
+          if (sending) Spinner(Modifier.size(20.dp), strokeWidth = 2.dp)
+          else Text(if (wait > 0) stringResource(R.string.code_wait, wait) else stringResource(if (sent) R.string.get_code_again else R.string.get_code))
+        }
+      }
+      ErrorHere(onSend = true)
+      if (busy) Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), contentAlignment = Alignment.Center) { Spinner() }
     }
   }
-  ErrorHere(onSend = true)
-  OutlinedTextField(
-    code,
-    { typed ->
-      code = typed.filter(Char::isDigit).take(6)
-      if (!errorOnSend) error = null
-      // C6-23: the 6th digit logs in; short of it, nothing to press (#149).
-      if (code.length == 6) submit()
-    },
-    Modifier.fillMaxWidth().padding(top = Space.XS).focusRequester(codeFocus), singleLine = true, enabled = !loggingIn,
-    isError = !errorOnSend && error?.first == R.string.reason_code,
-    label = { Text(stringResource(R.string.code_hint)) },
-    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-  )
-  ErrorHere(onSend = false)
-  if (loggingIn) Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), contentAlignment = Alignment.Center) { Spinner() }
 }
 
 /**
@@ -241,7 +642,16 @@ private fun ColumnScope.LoginForm(forTeam: Boolean, sendCode: suspend (String) -
  */
 internal fun loginError(code: String?, sending: Boolean): Pair<Int, Boolean> = when (code) {
   "invalid_phone", "wrong_code", "sms_too_frequent", "rate_limited", "offline" -> reasonOf(code) to false
+  "invalid_session" -> R.string.login_failed_server to false
   "sms_unavailable" -> R.string.reason_sms_unavailable to true
+  "password_invalid" -> R.string.login_password_invalid to false
+  "unsupported_step" -> R.string.login_upgrade_required to false
+  "passkey_unavailable" -> R.string.login_passkey_unavailable to false
+  "passkey_rejected" -> R.string.login_failed_server to true
+  "login_method_not_allowed" -> R.string.login_method_not_allowed to false
+  "no_login_method" -> R.string.login_no_method to false
+  "application_access_denied" -> R.string.login_access_denied to false
+  "registration_closed" -> R.string.login_registration_closed to false
   else -> (if (sending) R.string.reason_sms_unavailable else R.string.login_failed_server) to true
 }
 
@@ -264,6 +674,7 @@ private fun DeleteAccountSheet(delete: suspend () -> Unit, onDeleted: () -> Unit
     }
   }
   ActionSheet(stringResource(R.string.delete_account), modifier, onCancel) {
+    Text(stringResource(R.string.delete_only_trail_echo), Modifier.padding(bottom = Space.XS), style = MaterialTheme.typography.bodyLarge)
     for ((icon, text) in listOf(
       R.drawable.cloud_off_wght500_24px to R.string.delete_cloud,
       R.drawable.public_wght500_24px to R.string.delete_public,

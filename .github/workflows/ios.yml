@@ -3,7 +3,7 @@ name: ios
 on:
   push:
     branches: [main]
-    paths: &paths [shared/**, server/openapi.yaml, gradle/**, '*.gradle.kts', gradle.properties, .github/workflows/ios.yml]
+    paths: &paths [shared/**, server/openapi.yaml, gradle/**, '*.gradle.kts', gradle.properties, scripts/fetch-polaris.sh, .github/workflows/ios.yml]
   pull_request:
     paths: *paths
 jobs:
@@ -16,4 +16,5 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
+      - run: scripts/fetch-polaris.sh
       - run: ./gradlew :shared:compileKotlinIosArm64 :shared:iosSimulatorArm64Test

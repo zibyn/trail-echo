@@ -35,6 +35,10 @@ class MemoryTeamTransport(private val now: () -> Long = { 0L }) : TeamTransport 
   /** When [live] was asked, by [now], and from which cursor. */
   val connects = mutableListOf<Long>()
   val afters = mutableListOf<Long>()
+  /** The access token each [live] attempt authenticated with. */
+  val liveTokens = mutableListOf<String>()
+  /** Which access tokens the server accepts (default: all); a refreshed token may be needed after expiry. */
+  var tokenAllowed: (String) -> Boolean = { true }
   /** How often [team] was asked, and how long it takes to answer. */
   var teamCalls = 0
     private set
@@ -45,6 +49,9 @@ class MemoryTeamTransport(private val now: () -> Long = { 0L }) : TeamTransport 
   var answerDelay = 0L
   /** Photos uploaded. */
   var uploads = 0
+    private set
+  /** Message posts attempted (including resends and lost answers). */
+  var messageCalls = 0
     private set
 
   private var seq = 0L
@@ -65,12 +72,23 @@ class MemoryTeamTransport(private val now: () -> Long = { 0L }) : TeamTransport 
     var track: JsonObject? = null
   }
 
-  private class Stream(val team: MemTeam, val user: Long, var cursor: Long, val ch: Channel<Team>)
+  private class Stream(val team: MemTeam, val user: Long, var cursor: Long, val ch: Channel<Team>, val token: String)
 
-  fun account(user: Long) = Account("1380000000$user", "u$user")
+  fun account(user: Long) = Account(id = user, environment = "test", generation = 1) { "u$user" }
 
   /** The open streams drop, as when the signal goes for a moment. */
-  fun drop() = streams.toList().forEach { it.ch.close(OfflineError("offline")) }
+  fun drop() {
+    val gone = streams.toList()
+    streams.clear()
+    gone.forEach { it.ch.close(OfflineError("offline")) }
+  }
+
+  /** The open streams using [token] close, as when a server closes them at the access token's expiry. */
+  fun expireStreams(token: String? = null) {
+    val gone = streams.filter { token == null || it.token == token }
+    streams.removeAll(gone.toSet())
+    gone.forEach { it.ch.close() }
+  }
 
   /** All messages stored in team [id], resends not counted. */
   fun messages(id: Long) = teams.first { it.id == id }.messages.map { it.second }
@@ -80,12 +98,19 @@ class MemoryTeamTransport(private val now: () -> Long = { 0L }) : TeamTransport 
 
   private fun name(user: Long) = "队员$user"
 
-  private fun userOf(a: Account): Long {
+  private suspend fun tokenOf(a: Account): String {
     if (!online) throw OfflineError("offline")
-    return a.token.removePrefix("u").toLongOrNull() ?: throw OfflineError("unauthorized")
+    return a.token()
   }
 
-  private fun member(account: Account, id: Long): Pair<MemTeam, Long> {
+  private fun userOfToken(token: String): Long {
+    if (!tokenAllowed(token)) throw OfflineError("unauthorized")
+    return token.removePrefix("u").substringBefore('-').toLongOrNull() ?: throw OfflineError("unauthorized")
+  }
+
+  private suspend fun userOf(a: Account): Long = userOfToken(tokenOf(a))
+
+  private suspend fun member(account: Account, id: Long): Pair<MemTeam, Long> {
     val u = userOf(account)
     val t = teams.firstOrNull { it.id == id && it.members.any { m -> m.id == u } } ?: throw OfflineError("team_not_found")
     return t to u
@@ -179,6 +204,7 @@ class MemoryTeamTransport(private val now: () -> Long = { 0L }) : TeamTransport 
   }
 
   override suspend fun postMessage(account: Account, team: Long, message: String): TeamMessage {
+    messageCalls++
     val (t, u) = member(account, team)
     val lose = loseNextMessage.also { loseNextMessage = null }
     if (lose == false) throw OfflineError("timeout")
@@ -241,8 +267,11 @@ class MemoryTeamTransport(private val now: () -> Long = { 0L }) : TeamTransport 
     connects += now()
     afters += after
     if (!streamsUp) throw OfflineError("offline")
-    val (t, u) = member(account, team)
-    val s = Stream(t, u, seq, Channel(Channel.UNLIMITED))
+    val token = tokenOf(account)
+    liveTokens += token
+    val u = userOfToken(token)
+    val t = teams.firstOrNull { it.id == team && it.members.any { m -> m.id == u } } ?: throw OfflineError("team_not_found")
+    val s = Stream(t, u, seq, Channel(Channel.UNLIMITED), token)
     s.ch.trySend(view(t, u, after))
     if (t.ended) s.ch.close()
     streams += s

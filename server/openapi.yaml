@@ -11,27 +11,35 @@ info:
       A request without the header is not gated (curl, monitoring), so the app must always send it:
       an app that forgets it can never be forced to update.
     Every future feature path lists both headers and the 426 response.
-    Routes marked with bearerAuth need `Authorization: Bearer <token>` from /v1/auth/login; a missing,
-    unknown or logged-out token is 401 unauthorized. Everything else is anonymous.
+    Routes marked with bearerAuth need `Authorization: Bearer <token>`, a Polaris access token for this API
+    issued to the Trail Echo native public client. A missing, invalid, expired or wrong-application token,
+    or a verified subject without a Trail Echo account outside POST /v1/me, is 401 unauthorized with a Bearer
+    challenge. When token verification cannot reach the issuer, protected routes answer 503 data_unavailable.
+    Everything else is anonymous.
     Every error body is an Error: a code from ErrorCode plus the fields that code documents (ADR 0004).
     The Go server is generated from this file (`go generate ./...`, oapi-codegen): edit here first.
 servers:
   - url: /v1
 components:
   securitySchemes:
-    bearerAuth: {type: http, scheme: bearer, description: 'the token from /v1/auth/login; valid until logout'}
+    bearerAuth: {type: http, scheme: bearer, description: 'a Polaris access token for this API, issued to the Trail Echo native public client'}
+    polarisWebhook:
+      type: apiKey
+      in: header
+      name: webhook-signature
+      description: 'Dedicated Polaris event delivery auth: Standard Webhooks headers (webhook-id, webhook-timestamp, webhook-signature) over the raw body, verified with POLARIS_WEBHOOK_SECRET'
   parameters:
     DeviceId: {name: X-Device-Id, in: header, schema: {type: string}}
     ClientVersion: {name: X-Client-Version, in: header, schema: {type: integer}}
     TeamId: {name: id, in: path, required: true, schema: {type: integer, format: int64}}
     After: {name: after, in: query, schema: {type: integer, format: int64}, description: 'a Team''s cursor: only positions and messages stored after it'}
+    PolarisIdToken: {name: X-Polaris-Id-Token, in: header, schema: {type: string}, description: 'Polaris-signed ID token proving a fresh login after deletion; only used for POST /v1/me account opening, never as a bearer token and never logged'}
   schemas:
     ErrorCode:
       type: string
       enum:
         - invalid_request      # body or parameters don't parse
         - internal             # server-side failure; details only in the server log
-        - rate_limited         # login tries only
         - client_outdated
         - invalid_region
         - region_too_large
@@ -39,10 +47,8 @@ components:
         - daily_quota_exceeded
         - data_unavailable
         - unauthorized         # no, unknown or logged-out bearer token
-        - invalid_phone        # not an 11-digit +86 mobile number
-        - wrong_code           # the SMS code doesn't match, or has expired
-        - sms_too_frequent     # this number was sent too many codes; wait before asking again
-        - sms_unavailable      # the SMS provider failed or isn't configured
+        - account_deleted      # verified token belongs to a deleted account generation; stop and sign in again
+        - reauth_required      # a fresh Polaris login after deletion is needed to open the account
         - team_not_found       # no active team has this code, or the caller isn't a member of this team
         - not_initiator        # only the 发起人 may end the trip or set the 队伍轨迹
         - team_ended           # the trip was ended: no more positions or sharing
@@ -57,28 +63,11 @@ components:
         minClientVersion: {type: integer, description: set when error is client_outdated}
         maxAreaKm2: {type: integer, description: set when error is region_too_large}
         quotaBytes: {type: integer, format: int64, description: set when error is photo_quota_exceeded}
-    CodeRequest:
-      type: object
-      required: [phone]
-      properties:
-        phone: {type: string, description: '11-digit mainland mobile number, no +86'}
-    LoginRequest:
-      type: object
-      required: [phone, code]
-      properties:
-        phone: {type: string}
-        code: {type: string, description: the code from the SMS}
-    Login:
-      type: object
-      required: [token]
-      properties:
-        token: {type: string, description: 'bearer token; the app keeps it encrypted and sends it until logout'}
     Me:
       type: object
-      required: [id, phone, nickname]
+      required: [id, nickname]
       properties:
         id: {type: integer, format: int64}
-        phone: {type: string}
         nickname: {type: string, description: 'what teammates see, in every team (spec ux-v3 §8.4 第 5 条); a new account gets a default such as 岩羊27'}
         avatar: {type: string, description: 'the 头像, from /avatars/{avatar}; absent: none (shown by the nickname''s first character)'}
     NicknameRequest:
@@ -491,9 +480,6 @@ components:
         lat: {type: number, format: double}
         detail: {type: string, description: 'where it is, e.g. 陕西省 宝鸡市, to tell same-named places apart'}
   responses:
-    RateLimited:
-      description: Too many login tries for this number within the hour (rate_limited).
-      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     ClientOutdated:
       description: Client older than minClientVersion (client_outdated); the app shows "update required" on this online feature.
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
@@ -501,16 +487,13 @@ components:
       description: Server-side failure (internal).
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Unauthorized:
-      description: No, unknown or logged-out bearer token (unauthorized); the app logs out locally.
-      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
-    SmsUnavailable:
-      description: The SMS provider failed or isn't configured (sms_unavailable).
+      description: No, unknown or logged-out bearer token (unauthorized); the app stops using it.
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     TeamNotFound:
       description: No such team, or the caller isn't in it (team_not_found).
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     DataUnavailable:
-      description: Source data unreadable (data_unavailable).
+      description: A required upstream source is unavailable (data_unavailable); retry later.
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
 paths:
   /health:
@@ -713,74 +696,51 @@ paths:
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '503': {$ref: '#/components/responses/DataUnavailable'}
         '500': {$ref: '#/components/responses/Internal'}
-  /auth/code:
-    post:
-      operationId: postAuthCode
-      summary: Text a login code to a +86 number (spec §2.12, 阿里云号码认证 · 短信认证)
-      description: |
-        The code has 6 digits and is valid for 5 minutes; asking again replaces it. At most one code a
-        minute and 10 a day per number, 30 a day per caller IP (sms_too_frequent past them).
-      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
-      requestBody:
-        required: true
-        content: {application/json: {schema: {$ref: '#/components/schemas/CodeRequest'}}}
-      responses:
-        '204': {description: Sent}
-        '400': {description: 'invalid_request or invalid_phone', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
-        '429': {description: sms_too_frequent, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
-        '426': {$ref: '#/components/responses/ClientOutdated'}
-        '503': {$ref: '#/components/responses/SmsUnavailable'}
-        '500': {$ref: '#/components/responses/Internal'}
-  /auth/login:
-    post:
-      operationId: postAuthLogin
-      summary: Log in (signing up on first use) with the texted code
-      description: At most 10 tries an hour per number, right or wrong; past that every try is rate_limited.
-      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
-      requestBody:
-        required: true
-        content: {application/json: {schema: {$ref: '#/components/schemas/LoginRequest'}}}
-      responses:
-        '200': {description: Logged in, content: {application/json: {schema: {$ref: '#/components/schemas/Login'}}}}
-        '400': {description: 'invalid_request, invalid_phone or wrong_code', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
-        '429': {$ref: '#/components/responses/RateLimited'}
-        '426': {$ref: '#/components/responses/ClientOutdated'}
-        '503': {$ref: '#/components/responses/SmsUnavailable'}
-        '500': {$ref: '#/components/responses/Internal'}
-  /auth/logout:
-    post:
-      operationId: postAuthLogout
-      summary: End this token's session; the app keeps its local data (spec §2.12)
-      security: [{bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
-      responses:
-        '204': {description: Logged out}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '426': {$ref: '#/components/responses/ClientOutdated'}
-        '500': {$ref: '#/components/responses/Internal'}
   /me:
+    post:
+      operationId: postMe
+      summary: Open or fetch the caller's Trail Echo account (idempotent provisioning)
+      description: |
+        The only route that creates an account. The verified Polaris subject is bound to one Trail Echo account;
+        repeats return the same account with the same profile and never overwrite the nickname or avatar.
+        A subject that has deleted its account needs a fresh login proof in X-Polaris-Id-Token: a Polaris ID token
+        with the same sub and sid as the access token and auth_time strictly later than the deletion time. Missing
+        or unsound proof answers 401 reauth_required; an unavailable issuer answers 503 data_unavailable.
+      security: [{bearerAuth: []}]
+      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}, {$ref: '#/components/parameters/PolarisIdToken'}]
+      responses:
+        '200': {description: The account, created or existing, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
+        '426': {$ref: '#/components/responses/ClientOutdated'}
+        '500': {$ref: '#/components/responses/Internal'}
     get:
       operationId: getMe
-      summary: The logged-in account
+      summary: The caller's Trail Echo account (read-only)
+      description: Answers 401 unauthorized when the verified subject has no Trail Echo account yet; use POST /v1/me to open one.
       security: [{bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
     delete:
       operationId: deleteMe
-      summary: 注销账号 (spec §2.12)
+      summary: 注销山应账号 (spec §2.12); keeps the Polaris identity and local data
       description: |
-        Deletes everything the server holds of the caller: account and sessions, synced tracks, 标注组, 标注 and
-        photos, team memberships and positions, and their 队伍对话 photos. Their messages stay in the teams'
-        对话 as 已注销用户, content removed. The phone keeps its local data.
+        Deletes everything the server holds of the caller in Trail Echo: account, synced tracks, 标注组, 标注 and
+        photos, 公开轨迹, team memberships and positions, and their 队伍对话 media. Their messages stay in the teams'
+        对话 as 已注销用户, content removed. The phone keeps its local data; the Polaris User is not deleted.
+        Media removal is retried on a repeated DELETE when a file could not be removed; otherwise old authorizations
+        answer 401 account_deleted.
       security: [{bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
       responses:
         '204': {description: Deleted}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /me/nickname:
@@ -799,6 +759,7 @@ paths:
         '200': {description: Changed, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}
         '400': {description: 'invalid_request: empty or over 12 characters', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /me/avatar:
@@ -817,6 +778,7 @@ paths:
         '200': {description: Changed, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}
         '400': {description: 'invalid_request: not a JPEG, or too large', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
     delete:
@@ -828,6 +790,7 @@ paths:
       responses:
         '200': {description: Changed, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /avatars/{avatar}:
@@ -848,6 +811,7 @@ paths:
           content: {image/jpeg: {schema: {type: string, format: binary}}}
         '404': {description: image_not_found, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /sync:
@@ -862,6 +826,7 @@ paths:
       responses:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Sync'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
     post:
@@ -877,6 +842,7 @@ paths:
         '204': {description: Stored}
         '400': {description: 'invalid_request (a bad id, or a new one missing what it needs), or image_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /sync/photos:
@@ -894,6 +860,7 @@ paths:
         '400': {description: 'invalid_request: not a JPEG, or too large', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '413': {description: photo_quota_exceeded, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /sync/photos/{photo}:
@@ -909,6 +876,7 @@ paths:
         '200': {description: The JPEG, content: {image/jpeg: {schema: {type: string, format: binary}}}}
         '404': {description: image_not_found, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams:
@@ -925,6 +893,7 @@ paths:
         '200': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Team'}}}}
         '400': {description: invalid_request, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/join:
@@ -941,6 +910,7 @@ paths:
         '400': {description: invalid_request, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
     post:
@@ -957,6 +927,7 @@ paths:
         '400': {description: invalid_request, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}:
@@ -969,6 +940,7 @@ paths:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Team'}}}}
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}/live:
@@ -989,6 +961,7 @@ paths:
         '101': {description: Switching to WebSocket}
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}/positions:
@@ -1009,6 +982,7 @@ paths:
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '409': {description: team_ended, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}/sharing:
@@ -1026,6 +1000,7 @@ paths:
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '409': {description: team_ended, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}/leave:
@@ -1038,6 +1013,7 @@ paths:
         '204': {description: Left}
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}/end:
@@ -1051,6 +1027,7 @@ paths:
         '403': {description: not_initiator, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}/track:
@@ -1063,6 +1040,7 @@ paths:
         '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/TeamTrack'}}}}
         '404': {description: 'team_not_found, or no_team_track', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
     put:
@@ -1083,6 +1061,7 @@ paths:
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '409': {description: team_ended, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
     delete:
@@ -1095,6 +1074,7 @@ paths:
         '403': {description: not_initiator, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}/messages:
@@ -1112,6 +1092,7 @@ paths:
         '400': {description: 'invalid_request, or image_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}/images:
@@ -1132,6 +1113,7 @@ paths:
         '400': {description: 'invalid_request: not a JPEG, or too large', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '404': {$ref: '#/components/responses/TeamNotFound'}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}
   /teams/{id}/images/{image}:
@@ -1153,5 +1135,26 @@ paths:
           content: {image/jpeg: {schema: {type: string, format: binary}}}
         '404': {description: 'team_not_found or image_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
+        '426': {$ref: '#/components/responses/ClientOutdated'}
+        '500': {$ref: '#/components/responses/Internal'}
+  /webhooks/polaris:
+    post:
+      operationId: postPolarisWebhook
+      summary: Signed Polaris user event delivery (ADR 0004 dedicated auth)
+      description: |
+        Receives Polaris Application webhooks. Authenticated with a dedicated Standard Webhooks secret (never bearerAuth):
+        the raw request body (limited to 64 KiB) is verified against webhook-id, webhook-timestamp and webhook-signature
+        with POLARIS_WEBHOOK_SECRET before parsing. Only verified user.deleted events for this server's POLARIS_ISSUER
+        clean Trail Echo data, through the same idempotent cleanup as DELETE /v1/me. Unknown event types answer 2xx;
+        duplicate successful deliveries answer 2xx; retryable failures answer non-2xx; bad signatures and expired
+        timestamps clean nothing.
+      security: [{polarisWebhook: []}]
+      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
+      responses:
+        '204': {description: Accepted (including duplicates and unknown events, when the signature is valid)}
+        '400': {description: 'invalid_request: body too large, malformed event or timestamp', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '500': {$ref: '#/components/responses/Internal'}

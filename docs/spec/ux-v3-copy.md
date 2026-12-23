@@ -485,6 +485,8 @@
 | C6-49 | 注销 · 完成 | 提示条 | Toast「账号已注销，本机数据仍保留」MainActivity.kt:1062 | 「已注销 · 本机轨迹还在」 | #165、R21 |
 | C6-50 | 账号 / 登录页 · 没网 | 状态条 | — | 「没有网络」 | R7 |
 
+> 登录与账号由 Polaris 统一认证：短信、两步验证、换绑手机号与 Passkey 的系统界面在登录页内按 Polaris 返回的下一步推进。普通远端下线后本机已签发的一枚访问令牌最长仍可用一个访问令牌寿命（当前 10 分钟）；山应注销或已验签的 Polaris 删除通知立即阻断旧授权；协议以 [ux-v3.md](ux-v3.md) §8.6 与 [mvp.md](mvp.md) §2.12 为准。
+
 ### 关于
 
 | 编号 | 位置 | 载体 | 旧 | 新 | 来源 |
@@ -591,8 +593,8 @@
 | CS-04 | 有人加入 / 退出 | 页内 | — | 「{昵称} 加入了」/「{昵称} 退出了」（服务端补系统消息） | #163；退出新拟 |
 | CS-05 | 队伍轨迹设好 / 换了 | 页内 | 「发起人把队伍轨迹设为 / 换成 {名字}（反向，换了起点）」server/teamtrack.go:76-91 | 「发起人把队伍轨迹设为 / 换成 {名字}（反向、换了起点）」 | 新拟（括号里改顿号） |
 | CS-06 | 队伍轨迹取消 | 页内 | 「发起人取消了队伍轨迹」server/teamtrack.go:155 | 不变 | #163 |
-| CS-07 | 错误码 → 原因 | 提示条 / 页内 | 有文字的 `invalid_phone` `wrong_code` `sms_too_frequent` `sms_unavailable` `rate_limited` `team_not_found` `not_initiator` `team_ended` `unauthorized` `region_too_large` `region_unsupported`；没有文字的 `data_unavailable` `image_not_found` `invalid_region` `invalid_request` `limit` 落到「…没成功，再试一次」 | `offline` →「没有网络」；`data_unavailable` `limit` `invalid_request` 和未知码 →「服务器出错」；`image_not_found` →「图片读不了」；`invalid_region` `region_too_large` →「范围太大」；其余照 C2-90、C4-10、C4-15～17、C6-24～28 | R9；归类新拟 |
-| CS-08 | 短信验证码 | 短信 | 阿里云模板（不在仓库） | 不变 | 新拟 |
+| CS-07 | 错误码 → 原因 | 提示条 / 页内 | 有文字的 `invalid_phone` `wrong_code` `sms_too_frequent` `sms_unavailable` `rate_limited` `password_invalid` `passkey_unavailable` `login_method_not_allowed` `no_login_method` `application_access_denied` `registration_closed` `unsupported_step` `team_not_found` `not_initiator` `team_ended` `unauthorized` `account_deleted` `reauth_required` `region_too_large` `region_unsupported`；没有文字的 `data_unavailable` `image_not_found` `invalid_region` `invalid_request` `limit` 落到「…没成功，再试一次」 | `offline` →「没有网络」；`data_unavailable` `limit` `invalid_request` 和未知码 →「服务器出错」；`image_not_found` →「图片读不了」；`invalid_region` `region_too_large` →「范围太大」；Polaris 登录经 `PolarisSignIn` 映射的错误照 C6-24～30；其余照 C2-90、C4-10、C4-15～17 | R9；归类新拟；08 更新 |
+| CS-08 | 短信验证码 | 短信 | 阿里云模板（不在仓库） | 由部署的 Polaris 实例短信通道发送，模板和渠道凭据只在 Polaris 管理端配置（不在仓库） | 08 更新 |
 
 ## 收尾
 

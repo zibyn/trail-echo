@@ -114,15 +114,16 @@ import androidx.navigation3.ui.NavDisplay
 import androidx.savedstate.serialization.decodeFromSavedState
 import androidx.savedstate.serialization.encodeToSavedState
 import com.starsdom.trail.account.Account
+import com.starsdom.trail.account.AccountRuntime
 import com.starsdom.trail.account.AccountScreen
-import com.starsdom.trail.account.AccountStore
 import com.starsdom.trail.account.Avatar
 import com.starsdom.trail.account.AvatarCache
 import com.starsdom.trail.account.AvatarCropScreen
 import com.starsdom.trail.account.Crop
 import com.starsdom.trail.account.LocalAvatars
-import com.starsdom.trail.account.PREF_AVATAR
-import com.starsdom.trail.account.PREF_NICKNAME
+import com.starsdom.trail.account.RestoreResult
+import com.starsdom.trail.account.SignOutReason
+import com.starsdom.trail.account.SyncConsentSheet
 import com.starsdom.trail.map.Basemap
 import com.starsdom.trail.map.Compass
 import com.starsdom.trail.map.Crosshair
@@ -189,8 +190,7 @@ import com.starsdom.trail.nav.openTeam
 import com.starsdom.trail.nav.push
 import com.starsdom.trail.nav.tapped
 import com.starsdom.trail.nav.without
-import com.starsdom.trail.net.model.CodeRequestDto
-import com.starsdom.trail.net.model.LoginRequestDto
+import com.starsdom.trail.net.model.MeDto
 import com.starsdom.trail.net.model.NicknameRequestDto
 import com.starsdom.trail.net.orNull
 import com.starsdom.trail.net.outdated
@@ -284,6 +284,8 @@ import com.starsdom.trail.track.PREF_OVERLAYS
 import com.starsdom.trail.track.PREF_SYNC
 import com.starsdom.trail.track.PREF_SYNC_LAST
 import com.starsdom.trail.track.PREF_SYNC_MOBILE_PHOTOS
+import com.starsdom.trail.track.SyncConsent
+import com.starsdom.trail.track.SyncPermission
 import com.starsdom.trail.track.ParsedTrack
 import com.starsdom.trail.track.PublicSheet
 import com.starsdom.trail.track.Read
@@ -378,6 +380,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
@@ -439,7 +442,8 @@ class MainActivity : ComponentActivity() {
   /** The API client (ADR 0016); [quietNet] for what runs on its own (launch, timers, thumbnails): a client_outdated there never re-raises [UpgradePrompt]. */
   private val net by lazy { trailClient(prefs) }
   private val quietNet by lazy { trailClient(prefs, quiet = true) }
-  private val accounts by lazy { AccountStore(prefs) }
+  private val accounts by lazy { AccountRuntime.session(this) }
+  private val login by lazy { AccountRuntime.signIn(this) }
   /** Logged in (§2.12); null: everything but 队伍 and 同步 works, data stays on the phone. */
   private var account by mutableStateOf<Account?>(null)
   /** Its 昵称 (#184), kept from the last time the server said; null until it has. */
@@ -448,11 +452,14 @@ class MainActivity : ComponentActivity() {
   private var myAvatar by mutableStateOf<String?>(null)
   private var avatarBusy by mutableStateOf(false)
   private val avatars by lazy { AvatarCache(File(filesDir, "avatars")) { id ->
-    val acct = account ?: throw OfflineError("unauthorized")
+    val acct = accounts.account.value ?: throw OfflineError("unauthorized")
     quietNet.prepareGetAvatar(avatar = id, block = acct.auth()).execute { it.bodyAsBytes() }
   } }
   /** 同步 on (§2.12), and photos over mobile data too. */
   private var syncOn by mutableStateOf(false)
+  /** Sync is off until the user confirms the target account and what local data will upload. */
+  private var syncNeedsConsent by mutableStateOf(false)
+  private var syncConsent by mutableStateOf<SyncConsent?>(null)
   private var mobilePhotos by mutableStateOf(false)
   /** §2.2 layer drawer choices, kept in prefs. */
   private var basemap by mutableStateOf(Basemap.Terrain)
@@ -696,15 +703,25 @@ class MainActivity : ComponentActivity() {
     File(filesDir, "weather").deleteRecursively()
     leftHanded = prefs.getBoolean(PREF_LEFT_HANDED, false)
     offTrackM = prefs.getInt(PREF_OFF_TRACK, OFF_TRACK_M)
-    account = accounts.get()
-    nickname = prefs.getString(PREF_NICKNAME, null)
-    myAvatar = prefs.getString(PREF_AVATAR, null)
+    val restored = AccountRuntime.restore(this)
+    // The old encrypted credential was cleared on this start: do not auto-upload until ticket 05 decides ownership.
+    val legacyCleared = restored is RestoreResult.LegacyCleared
+    account = accounts.account.value
+    nickname = account?.nickname
+    myAvatar = account?.avatar
+    if (legacyCleared) {
+      // Old synced ownership waits for consent: stop automatic upload, keep local data and the ownership fact.
+      prefs.edit().putBoolean(PREF_SYNC, false).apply()
+    }
     // Another phone may have changed the 昵称 or 头像 since.
     if (savedInstanceState == null) account?.let(::fetchMe)
-    syncOn = prefs.getBoolean(PREF_SYNC, false)
+    val permission = CloudSync.permission(this, account)
+    syncOn = permission == SyncPermission.Enabled
+    syncNeedsConsent = permission is SyncPermission.NeedsConsent
     mobilePhotos = prefs.getBoolean(PREF_SYNC_MOBILE_PHOTOS, false)
-    // §2.12: syncs on opening the app.
-    if (savedInstanceState == null) CloudSync.request(this)
+    // §2.12: syncs on opening the app, once ownership for this account is proven.
+    if (savedInstanceState == null && syncOn) CloudSync.request(this)
+    lifecycleScope.launch { accounts.account.collect { onSessionAccount(it) } }
     trails = prefs.getBoolean(PREF_TRAILS, true)
     // Asked by team once; the account's 昵称 is the name now (#184).
     // ponytail: runs every start; drop it once no install from before #184 is left.
@@ -1858,42 +1875,53 @@ class MainActivity : ComponentActivity() {
                   avatarBusy = avatarBusy,
                   onPickAvatar = { pickAvatar.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                   onDropAvatar = ::dropAvatar,
-                  saveNickname = { n -> account?.let { net.putMeNickname(nicknameRequestDto = NicknameRequestDto(n), block = it.auth()) } ?: throw OfflineError("unauthorized") },
+                  saveNickname = { n ->
+                    val acct = account ?: throw OfflineError("unauthorized")
+                    val me = try {
+                      net.putMeNickname(nicknameRequestDto = NicknameRequestDto(n), block = acct.auth()).body()
+                    } catch (e: OfflineError) {
+                      if (e.code == "account_deleted") onAccountGone(acct)
+                      throw e
+                    }
+                    if (accounts.updateProfile(acct, me.nickname, me.avatar.orNull()) == null) throw OfflineError("unauthorized")
+                  },
                   onNickname = ::keepNickname,
                   onBack = ::closeLogin,
                   forTeam = loginForTeam,
-                  sendCode = { net.postAuthCode(codeRequestDto = CodeRequestDto(it)) },
-                  login = { phone, code -> Account(phone, net.postAuthLogin(loginRequestDto = LoginRequestDto(phone, code)).body().token) },
-                  onLogin = {
-                    accounts.set(it)
-                    account = it
-                    fetchMe(it)
-                    pages.remove(Page.Login)
-                    loginForTeam = false
-                    // C6-31: 同步 comes on with it (§8.6 第 6 条). A 建队 / 加入 it was asked for, the 队伍页 now carries out.
-                    hint = Hint(getString(R.string.hint_logged_in_syncing))
-                    setSync(true)
-                  },
+                  signIn = login,
+                  onLogin = { acct -> onSignedIn(acct) },
                   inTeam = team != null,
                   // C6-45: back to 设置.
                   onLogout = { logout(); pages.remove(Page.Login); hint = Hint(getString(R.string.hint_logged_out)) },
                   sync = syncOn,
+                  syncNeedsConsent = syncNeedsConsent,
                   lastSync = remember(pulled) { lastSyncText() },
                   onSync = ::setSync,
                   mobilePhotos = mobilePhotos,
                   onMobilePhotos = { mobilePhotos = it; prefs.edit().putBoolean(PREF_SYNC_MOBILE_PHOTOS, it).apply() },
-                  deleteAccount = { account?.let { net.deleteMe(block = it.auth()) } },
+                  deleteAccount = {
+                    val acct = account ?: throw OfflineError("unauthorized")
+                    val auth = acct.auth()
+                    try {
+                      net.deleteMe(block = auth)
+                    } catch (e: OfflineError) {
+                      // A retry after the server already cleaned the account is a successful deletion.
+                      if (e.code != "account_deleted") throw e
+                    }
+                  },
                   onDeleted = {
-                    CloudSync.forget(this@MainActivity)
+                    account?.let { CloudSync.forget(this@MainActivity, it) }
                     syncOn = false
+                    syncNeedsConsent = false
+                    syncConsent = null
                     quitTeam()
-                    accounts.set(null)
-                    account = null
-                    keepNickname(null)
-                    keepAvatar(null)
                     avatars.clear()
+                    account = null
+                    nickname = null
+                    myAvatar = null
                     pages.remove(Page.Login)
                     hint = Hint(getString(R.string.hint_account_deleted))
+                    lifecycleScope.launch { accounts.signOut() }
                   },
                   online = online,
                 )
@@ -2075,6 +2103,15 @@ class MainActivity : ComponentActivity() {
               thread { runCatching { runBlocking { checkForUpdate(prefs, force = true) } } }
               pages.open(Page.About)
             }, onDismiss = { ClientOutdated.prompt.value = false })
+          }
+          syncConsent?.let { consent ->
+            BackHandler { syncConsent = null }
+            SyncConsentSheet(
+              consent.account, consent.reason, consent.upload,
+              onConfirm = ::confirmSyncConsent,
+              onCancel = { syncConsent = null },
+              modifier = Modifier.align(Alignment.BottomCenter),
+            )
           }
         }
       }
@@ -2519,9 +2556,13 @@ class MainActivity : ComponentActivity() {
 
   /** 公开轨迹 (§2.8) or 撤回 ([public] false): the server gets it with 同步, so that comes first. */
   private fun togglePublic(id: Long, public: Boolean) {
-    // C2-72: straight to 登录 (or 同步), which says why.
-    if (account == null || !syncOn) {
+    // C2-72: straight to 登录 (or 同步), which says why; unproven ownership asks before anything is published.
+    if (account == null) {
       pages.open(Page.Login)
+      return
+    }
+    if (!syncOn) {
+      if (syncNeedsConsent) showSyncConsent() else pages.open(Page.Login)
       return
     }
     // C2-73: the 「已公开」 tag shows or goes in place.
@@ -2533,6 +2574,8 @@ class MainActivity : ComponentActivity() {
     pages.remove(Page.Login)
     teamAfterLogin = null
     loginForTeam = false
+    // Backing out cancels any challenge in flight; an already signed-in account is untouched.
+    lifecycleScope.launch { login.cancel() }
   }
 
   /** The 队伍页 (ux-v2 §4.4): its 群聊, or 建队 / 加入; a login is only asked for on 建队 or 加入 (ux-v2 §8 路径 5). */
@@ -2625,14 +2668,87 @@ class MainActivity : ComponentActivity() {
     teamSession.forget()
   }
 
-  private fun fetchMe(acct: Account) = thread {
-    runCatching { runBlocking { net.getMe(block = acct.auth()).body() } }.onSuccess { me -> runOnUiThread { keepNickname(me.nickname); keepAvatar(me.avatar.orNull()) } }
+  /** A successful sign-in: auto-sync only for a new install or proven same account; otherwise ask first. */
+  private fun onSignedIn(acct: Account) {
+    if (account != null && !account!!.sameSession(acct)) { quitTeam(); avatars.clear() }
+    account = acct
+    nickname = acct.nickname
+    myAvatar = acct.avatar
+    pages.remove(Page.Login)
+    loginForTeam = false
+    when (val permission = CloudSync.onSignedIn(this, acct)) {
+      SyncPermission.Enabled -> {
+        syncOn = true
+        syncNeedsConsent = false
+        syncConsent = null
+        // C6-31: 同步 comes on with it (§8.6 第 6 条). A 建队 / 加入 it was asked for, the 队伍页 now carries out.
+        hint = Hint(getString(R.string.hint_logged_in_syncing))
+      }
+      is SyncPermission.NeedsConsent -> {
+        syncOn = false
+        syncNeedsConsent = true
+        syncConsent = SyncConsent(acct, permission.reason, permission.upload)
+        hint = Hint(getString(R.string.hint_logged_in))
+      }
+      SyncPermission.Off -> {
+        syncOn = false
+        syncNeedsConsent = false
+        syncConsent = null
+        hint = Hint(getString(R.string.hint_logged_in))
+      }
+    }
   }
 
-  /** The 头像 id as the server last said it (null: none or logged out), kept for the next start. */
-  private fun keepAvatar(id: String?) {
-    myAvatar = id
-    prefs.edit().putString(PREF_AVATAR, id).apply()
+  /** The session's current account, on any thread: updates the UI and stops old work when it becomes unavailable. */
+  private fun onSessionAccount(next: Account?) {
+    val previous = account
+    if (next == previous) return
+    val changedSession = previous != null && (next == null || !previous.sameSession(next))
+    if (changedSession) {
+      CloudSync.stop()
+      syncConsent = null
+      syncNeedsConsent = false
+    }
+    account = next
+    if (next == null) {
+      if (previous != null) {
+        nickname = null
+        myAvatar = null
+        avatars.clear()
+        quitTeam()
+        syncOn = false
+        syncNeedsConsent = false
+        syncConsent = null
+        prefs.edit().putBoolean(PREF_SYNC, false).apply()
+      }
+      return
+    }
+    if (changedSession) {
+      avatars.clear()
+      quitTeam()
+      syncOn = false
+    } else if (previous == null) {
+      syncOn = false
+    }
+    nickname = next.nickname
+    myAvatar = next.avatar
+  }
+
+  private fun fetchMe(acct: Account) = thread {
+    val result = runCatching { runBlocking {
+      val me = net.getMe(block = acct.auth()).body()
+      accounts.updateProfile(acct, me.nickname, me.avatar.orNull())
+    } }
+    result.onSuccess { updated ->
+      if (updated != null) runOnUiThread {
+        if (account?.sameSession(updated) == true) {
+          account = updated
+          nickname = updated.nickname
+          myAvatar = updated.avatar
+        }
+      }
+    }
+    result.onFailure { if (it.errorCode == "account_deleted") onAccountGone(acct) }
   }
 
   /**
@@ -2640,51 +2756,121 @@ class MainActivity : ComponentActivity() {
    * old one and says so with 重试 (C6-35).
    */
   private fun uploadAvatar(jpeg: ByteArray): Unit = changeAvatar({ acct ->
-    net.putMeAvatar(string = jpeg, bodyType = typeInfo<ByteArray>(), block = acct.auth()).body().avatar.orNull()!!.also { id -> avatars.keep(id, jpeg) }
+    val me = net.putMeAvatar(string = jpeg, bodyType = typeInfo<ByteArray>(), block = acct.auth()).body()
+    me.avatar.orNull()?.let { id -> avatars.keep(id, jpeg) }
+    me
   }) { uploadAvatar(jpeg) }
 
-  private fun dropAvatar(): Unit = changeAvatar({ acct -> net.deleteMeAvatar(block = acct.auth()); null }, ::dropAvatar)
+  private fun dropAvatar(): Unit = changeAvatar({ acct -> net.deleteMeAvatar(block = acct.auth()).body() }, ::dropAvatar)
 
-  private fun changeAvatar(call: suspend (Account) -> String?, retry: () -> Unit) {
+  private fun changeAvatar(call: suspend (Account) -> MeDto, retry: () -> Unit) {
     val acct = account ?: return
     if (avatarBusy) return
     avatarBusy = true
     thread {
-      val result = runCatching { runBlocking { call(acct) } }
+      val result = runCatching { runBlocking {
+        val me = call(acct)
+        accounts.updateProfile(acct, me.nickname, me.avatar.orNull())
+      } }
       runOnUiThread {
         avatarBusy = false
-        result.onSuccess(::keepAvatar).onFailure { hint = failHint(R.string.result_avatar_not_changed, reasonOf(it.errorCode), retry) }
+        result.onSuccess { updated ->
+          if (updated != null && account?.sameSession(updated) == true) {
+            account = updated
+            nickname = updated.nickname
+            myAvatar = updated.avatar
+          }
+        }.onFailure {
+          if (it.errorCode == "account_deleted") onAccountGone(acct)
+          else hint = failHint(R.string.result_avatar_not_changed, reasonOf(it.errorCode), retry)
+        }
       }
     }
+  }
+
+  /** The server said this account no longer exists: stop upload/team work, keep local data, clear the association. */
+  private fun onAccountGone(acct: Account) {
+    if (accounts.account.value?.sameSession(acct) != true) return
+    CloudSync.forget(this, acct)
+    lifecycleScope.launch { accounts.invalidate(acct, SignOutReason.Remote) }
   }
 
   /** When 同步 last went through, 「14:05」, if ever. */
   private fun lastSyncText() = prefs.getLong(PREF_SYNC_LAST, 0L).takeIf { it > 0 }?.let { SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(it)) }
 
-  /** The 昵称 as the server last said it (null: logged out), kept for the next start. */
+  /** The 昵称 as the server last said (null: logged out); the session keeps it in the account cache. */
   private fun keepNickname(name: String?) {
     nickname = name
-    prefs.edit().putString(PREF_NICKNAME, name).apply()
   }
 
-  /** §2.12 退出登录: local data stays; the server forgets the token when it can be reached. */
+  /** §2.12 退出登录: local data stays; Polaris forgets this device's Session when it can be reached, offline too. */
   private fun logout() {
-    val old = account ?: return
+    if (account == null) return
     quitTeam()
     setSync(false)
-    accounts.set(null)
-    account = null
-    keepNickname(null)
-    keepAvatar(null)
+    syncNeedsConsent = false
+    syncConsent = null
     avatars.clear()
-    thread { runCatching { runBlocking { net.postAuthLogout(block = old.auth()) } } }
+    account = null
+    nickname = null
+    myAvatar = null
+    lifecycleScope.launch { accounts.signOut() }
   }
 
-  /** 开启同步 / 关闭同步 (§2.12); turning it on uploads what's only on this phone. */
+  /** 开启同步 / 关闭同步 (§2.12); on needs proven ownership (or the consent prompt), off keeps local data. */
   private fun setSync(on: Boolean) {
-    syncOn = on
     val acct = account
-    if (on && acct != null) CloudSync.enable(this, acct) else prefs.edit().putBoolean(PREF_SYNC, false).apply()
+    if (on && acct != null) {
+      when (val permission = CloudSync.setEnabled(this, acct, true)) {
+        SyncPermission.Enabled -> {
+          syncOn = true
+          syncNeedsConsent = false
+          syncConsent = null
+        }
+        is SyncPermission.NeedsConsent -> {
+          syncOn = false
+          syncNeedsConsent = true
+          syncConsent = SyncConsent(acct, permission.reason, permission.upload)
+        }
+        SyncPermission.Off -> syncOn = false
+      }
+    } else {
+      if (acct != null) CloudSync.setEnabled(this, acct, false)
+      syncOn = false
+      if (!on) syncConsent = null
+    }
+  }
+
+  private fun showSyncConsent() {
+    val acct = account ?: return
+    val permission = CloudSync.permission(this, acct)
+    if (permission is SyncPermission.NeedsConsent) {
+      syncNeedsConsent = true
+      syncConsent = SyncConsent(acct, permission.reason, permission.upload)
+    }
+  }
+
+  private fun confirmSyncConsent() {
+    val acct = account
+    val consent = syncConsent
+    if (acct == null || consent == null || !acct.sameSession(consent.account)) { syncConsent = null; return }
+    when (val permission = CloudSync.consent(this, acct)) {
+      SyncPermission.Enabled -> {
+        syncOn = true
+        syncNeedsConsent = false
+        syncConsent = null
+      }
+      is SyncPermission.NeedsConsent -> {
+        syncOn = false
+        syncNeedsConsent = true
+        syncConsent = SyncConsent(acct, permission.reason, permission.upload)
+      }
+      SyncPermission.Off -> {
+        syncOn = false
+        syncNeedsConsent = false
+        syncConsent = null
+      }
+    }
   }
 
   private fun pickBasemap(b: Basemap) {

@@ -26,9 +26,6 @@ class AccountTest {
     assertEquals(12, nicknameLength("🏔".repeat(12)))
   }
 
-  // C6-39
-  @Test fun phoneShownMasked() = assertEquals("+86 138****8000", maskedPhone("13800138000"))
-
   // A dot's or avatar's 首字: the first character whole, an emoji included.
   @Test fun initialIsTheFirstCharacter() {
     assertEquals("岩", initial("岩羊27"))
@@ -52,5 +49,17 @@ class LoginErrorTest {
     assertEquals(R.string.reason_sms_unavailable to true, loginError(null, sending = true))
     assertEquals(R.string.login_failed_server to true, loginError("data_unavailable", sending = false))
     assertEquals(R.string.login_failed_server to true, loginError(null, sending = false))
+  }
+
+  @Test fun polarisStepsMapToTheirOwnReasons() {
+    assertEquals(R.string.login_password_invalid to false, loginError("password_invalid", sending = false))
+    assertEquals(R.string.login_upgrade_required to false, loginError("unsupported_step", sending = false))
+    assertEquals(R.string.login_passkey_unavailable to false, loginError("passkey_unavailable", sending = false))
+    assertEquals(R.string.login_failed_server to true, loginError("passkey_rejected", sending = false))
+    assertEquals(R.string.login_method_not_allowed to false, loginError("login_method_not_allowed", sending = false))
+    assertEquals(R.string.login_no_method to false, loginError("no_login_method", sending = false))
+    assertEquals(R.string.login_access_denied to false, loginError("application_access_denied", sending = false))
+    assertEquals(R.string.login_registration_closed to false, loginError("registration_closed", sending = false))
+    assertEquals(R.string.login_failed_server to false, loginError("invalid_session", sending = false))
   }
 }
