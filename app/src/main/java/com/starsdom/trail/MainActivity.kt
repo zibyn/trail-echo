@@ -122,6 +122,7 @@ import com.starsdom.trail.account.AvatarCropScreen
 import com.starsdom.trail.account.Crop
 import com.starsdom.trail.account.LocalAvatars
 import com.starsdom.trail.account.RestoreResult
+import com.starsdom.trail.account.SignOutReason
 import com.starsdom.trail.account.SyncConsentSheet
 import com.starsdom.trail.map.Basemap
 import com.starsdom.trail.map.Compass
@@ -1877,7 +1878,12 @@ class MainActivity : ComponentActivity() {
                   onDropAvatar = ::dropAvatar,
                   saveNickname = { n ->
                     val acct = account ?: throw OfflineError("unauthorized")
-                    val me = net.putMeNickname(nicknameRequestDto = NicknameRequestDto(n), block = acct.auth()).body()
+                    val me = try {
+                      net.putMeNickname(nicknameRequestDto = NicknameRequestDto(n), block = acct.auth()).body()
+                    } catch (e: OfflineError) {
+                      if (e.code == "account_deleted") onAccountGone()
+                      throw e
+                    }
                     if (accounts.updateProfile(acct, me.nickname, me.avatar.orNull()) == null) throw OfflineError("unauthorized")
                   },
                   onNickname = ::keepNickname,
@@ -1897,7 +1903,12 @@ class MainActivity : ComponentActivity() {
                   deleteAccount = {
                     val acct = account ?: throw OfflineError("unauthorized")
                     val auth = acct.auth()
-                    net.deleteMe(block = auth)
+                    try {
+                      net.deleteMe(block = auth)
+                    } catch (e: OfflineError) {
+                      // A retry after the server already cleaned the account is a successful deletion.
+                      if (e.code != "account_deleted") throw e
+                    }
                   },
                   onDeleted = {
                     CloudSync.forget(this@MainActivity)
@@ -2738,6 +2749,7 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+    result.onFailure { if (it.errorCode == "account_deleted") onAccountGone() }
   }
 
   /**
@@ -2769,9 +2781,18 @@ class MainActivity : ComponentActivity() {
             nickname = updated.nickname
             myAvatar = updated.avatar
           }
-        }.onFailure { hint = failHint(R.string.result_avatar_not_changed, reasonOf(it.errorCode), retry) }
+        }.onFailure {
+          if (it.errorCode == "account_deleted") onAccountGone()
+          else hint = failHint(R.string.result_avatar_not_changed, reasonOf(it.errorCode), retry)
+        }
       }
     }
+  }
+
+  /** The server said this account no longer exists: stop upload/team work, keep local data, clear the association. */
+  private fun onAccountGone() {
+    CloudSync.forget(this)
+    lifecycleScope.launch { accounts.invalidate(SignOutReason.Remote) }
   }
 
   /** When 同步 last went through, 「14:05」, if ever. */

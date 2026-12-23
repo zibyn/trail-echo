@@ -30,6 +30,8 @@ fun reasonOf(code: String?): Int = when (code) {
   "not_initiator" -> R.string.reason_not_initiator
   "team_ended" -> R.string.reason_team_ended
   "unauthorized" -> R.string.reason_logged_out
+  "account_deleted" -> R.string.reason_account_deleted
+  "reauth_required" -> R.string.reason_relogin_required
   "invalid_phone" -> R.string.reason_phone
   "wrong_code" -> R.string.reason_code
   "sms_too_frequent" -> R.string.reason_sms_frequent

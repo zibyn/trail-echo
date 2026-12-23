@@ -23,11 +23,17 @@ servers:
 components:
   securitySchemes:
     bearerAuth: {type: http, scheme: bearer, description: 'a Polaris access token for this API, issued to the Trail Echo native public client'}
+    polarisWebhook:
+      type: apiKey
+      in: header
+      name: webhook-signature
+      description: 'Dedicated Polaris event delivery auth: Standard Webhooks headers (webhook-id, webhook-timestamp, webhook-signature) over the raw body, verified with POLARIS_WEBHOOK_SECRET'
   parameters:
     DeviceId: {name: X-Device-Id, in: header, schema: {type: string}}
     ClientVersion: {name: X-Client-Version, in: header, schema: {type: integer}}
     TeamId: {name: id, in: path, required: true, schema: {type: integer, format: int64}}
     After: {name: after, in: query, schema: {type: integer, format: int64}, description: 'a Team''s cursor: only positions and messages stored after it'}
+    PolarisIdToken: {name: X-Polaris-Id-Token, in: header, schema: {type: string}, description: 'Polaris-signed ID token proving a fresh login after deletion; only used for POST /v1/me account opening, never as a bearer token and never logged'}
   schemas:
     ErrorCode:
       type: string
@@ -42,6 +48,8 @@ components:
         - daily_quota_exceeded
         - data_unavailable
         - unauthorized         # no, unknown or logged-out bearer token
+        - account_deleted      # verified token belongs to a deleted account generation; stop and sign in again
+        - reauth_required      # a fresh Polaris login after deletion is needed to open the account
         - invalid_phone        # not an 11-digit +86 mobile number
         - wrong_code           # the SMS code doesn't match, or has expired
         - sms_too_frequent     # this number was sent too many codes; wait before asking again
@@ -769,8 +777,11 @@ paths:
       description: |
         The only route that creates an account. The verified Polaris subject is bound to one Trail Echo account;
         repeats return the same account with the same profile and never overwrite the nickname or avatar.
+        A subject that has deleted its account needs a fresh login proof in X-Polaris-Id-Token: a Polaris ID token
+        with the same sub and sid as the access token and auth_time strictly later than the deletion time. Missing
+        or unsound proof answers 401 reauth_required; an unavailable issuer answers 503 data_unavailable.
       security: [{bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
+      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}, {$ref: '#/components/parameters/PolarisIdToken'}]
       responses:
         '200': {description: The account, created or existing, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
@@ -791,11 +802,13 @@ paths:
         '500': {$ref: '#/components/responses/Internal'}
     delete:
       operationId: deleteMe
-      summary: 注销账号 (spec §2.12)
+      summary: 注销山应账号 (spec §2.12); keeps the Polaris identity and local data
       description: |
-        Deletes everything the server holds of the caller: account and sessions, synced tracks, 标注组, 标注 and
-        photos, team memberships and positions, and their 队伍对话 photos. Their messages stay in the teams'
-        对话 as 已注销用户, content removed. The phone keeps its local data.
+        Deletes everything the server holds of the caller in Trail Echo: account and sessions, synced tracks, 标注组, 标注 and
+        photos, 公开轨迹, team memberships and positions, and their 队伍对话 media. Their messages stay in the teams'
+        对话 as 已注销用户, content removed. The phone keeps its local data; the Polaris User is not deleted.
+        Media removal is retried on a repeated DELETE when a file could not be removed; otherwise old authorizations
+        answer 401 account_deleted.
       security: [{bearerAuth: []}]
       parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
       responses:
@@ -1195,6 +1208,26 @@ paths:
             Cache-Control: {schema: {type: string}, description: 'private; images never change'}
           content: {image/jpeg: {schema: {type: string, format: binary}}}
         '404': {description: 'team_not_found or image_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/DataUnavailable'}
+        '426': {$ref: '#/components/responses/ClientOutdated'}
+        '500': {$ref: '#/components/responses/Internal'}
+  /webhooks/polaris:
+    post:
+      operationId: postPolarisWebhook
+      summary: Signed Polaris user event delivery (ADR 0004 dedicated auth)
+      description: |
+        Receives Polaris Application webhooks. Authenticated with a dedicated Standard Webhooks secret (never bearerAuth):
+        the raw request body (limited to 64 KiB) is verified against webhook-id, webhook-timestamp and webhook-signature
+        with POLARIS_WEBHOOK_SECRET before parsing. Only verified user.deleted events for this server's POLARIS_ISSUER
+        clean Trail Echo data, through the same idempotent cleanup as DELETE /v1/me. Unknown event types answer 2xx;
+        duplicate successful deliveries answer 2xx; retryable failures answer non-2xx; bad signatures and expired
+        timestamps clean nothing.
+      security: [{polarisWebhook: []}]
+      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
+      responses:
+        '204': {description: Accepted (including duplicates and unknown events, when the signature is valid)}
+        '400': {description: 'invalid_request: body too large, malformed event or timestamp', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '503': {$ref: '#/components/responses/DataUnavailable'}
         '426': {$ref: '#/components/responses/ClientOutdated'}

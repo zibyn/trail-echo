@@ -95,7 +95,7 @@ func migrationDB(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(db.Close)
 	if _, err := db.Exec(ctx, `DROP TABLE IF EXISTS polaris_migration_items;
-		DROP TABLE IF EXISTS public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE;
+		DROP TABLE IF EXISTS polaris_webhook_events, pending_media_deletions, polaris_approved_sids, polaris_deletions, public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE;
 		DROP SEQUENCE IF EXISTS sync_rev;`); err != nil {
 		t.Fatal(err)
 	}

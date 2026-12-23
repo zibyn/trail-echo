@@ -14,6 +14,7 @@ import com.starsdom.trail.OfflineError
 import com.starsdom.trail.account.Account
 import com.starsdom.trail.account.AccountRuntime
 import com.starsdom.trail.account.AccountSession
+import com.starsdom.trail.account.SignOutReason
 import com.starsdom.trail.net.client.BaseApi
 import com.starsdom.trail.net.model.DatumDto
 import com.starsdom.trail.net.model.SyncChangesDto
@@ -388,8 +389,15 @@ object CloudSync {
       failed.value = false
     } catch (e: Throwable) {
       if (token != stopGeneration) return
-      val prefs = prefsOf(app)
       val session = env.session(app)
+      // The server explicitly said this account was deleted: stop uploading, keep local records and the
+      // ownership fact for 05's reopen consent, and clear the account association. No retry.
+      if (e is OfflineError && e.code == "account_deleted") {
+        forget(app)
+        scope.launch { session.invalidate(SignOutReason.Remote) }
+        return
+      }
+      val prefs = prefsOf(app)
       val current = session.account.value
       val owner = ownerOf(prefs)
       val stillAllowed = prefs.getBoolean(PREF_SYNC, false) && current != null && owner != null &&

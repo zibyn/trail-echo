@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/jpeg"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -355,56 +357,222 @@ func (s *server) GetSyncPhoto(ctx context.Context, req api.GetSyncPhotoRequestOb
 	return api.GetSyncPhoto200ImagejpegResponse{Body: bytes.NewReader(b), ContentLength: int64(len(b))}, nil
 }
 
-// DeleteMe is 注销账号: everything of the caller's goes, their 队伍对话 messages stay as 已注销用户 with
-// the content removed, and teams they started lose their 发起人 (nobody can 结束行程; the last one out ends it).
-func (s *server) DeleteMe(ctx context.Context, _ api.DeleteMeRequestObject) (api.DeleteMeResponseObject, error) {
-	u := userOf(ctx).id
-	var photos, images []string
+const (
+	mediaSyncPhoto = "sync_photo"
+	mediaTeamImage = "team_image"
+	mediaAvatar    = "avatar"
+)
+
+type pendingMedia struct {
+	Kind string
+	ID   string
+}
+
+// cleanupUserTx removes one Trail Echo account's cloud data in tx, leaving durable file identifiers
+// in pending_media_deletions before the account row goes. Others' messages and saved copies stay.
+func cleanupUserTx(ctx context.Context, tx pgx.Tx, u int64, issuer, sub string) error {
+	if err := leaveOthers(ctx, tx, u, 0); err != nil {
+		return err
+	}
+	// A system note stays one, its words gone too (they may name them).
+	if _, err := tx.Exec(ctx, `UPDATE team_messages SET user_id = NULL, kind = CASE WHEN kind = 'system' THEN 'system' ELSE 'text' END, text = '消息已删除',
+		lat = NULL, lon = NULL, image = NULL WHERE user_id = $1`, u); err != nil {
+		return err
+	}
+	// Someone else's message may show one of these photos: it loses it.
+	if _, err := tx.Exec(ctx, "UPDATE team_messages SET image = NULL WHERE image IN (SELECT id FROM team_images WHERE user_id = $1)", u); err != nil {
+		return err
+	}
+	rows, _ := tx.Query(ctx, "DELETE FROM team_images WHERE user_id = $1 RETURNING id", u)
+	images, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	rows, _ = tx.Query(ctx, "DELETE FROM sync_photos WHERE user_id = $1 RETURNING id", u)
+	photos, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "UPDATE teams SET initiator = NULL WHERE initiator = $1", u); err != nil {
+		return err
+	}
+	// Sessions, synced tracks, 标注组 and 标注, 公开轨迹, memberships and positions go with it (ON DELETE CASCADE).
 	var avatar *string
-	err := pgx.BeginFunc(ctx, s.cloud.db, func(tx pgx.Tx) error {
-		if err := leaveOthers(ctx, tx, u, 0); err != nil {
+	if err := tx.QueryRow(ctx, "DELETE FROM users WHERE id = $1 RETURNING avatar", u).Scan(&avatar); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	record := func(kind, id string) error {
+		_, err := tx.Exec(ctx, `INSERT INTO pending_media_deletions (issuer, sub, kind, id) VALUES ($1, $2, $3, $4)
+			ON CONFLICT DO NOTHING`, issuer, sub, kind, id)
+		return err
+	}
+	for _, id := range photos {
+		if err := record(mediaSyncPhoto, id); err != nil {
 			return err
 		}
-		// A system note stays one, its words gone too (they may name them).
-		if _, err := tx.Exec(ctx, `UPDATE team_messages SET user_id = NULL, kind = CASE WHEN kind = 'system' THEN 'system' ELSE 'text' END, text = '消息已删除',
-			lat = NULL, lon = NULL, image = NULL WHERE user_id = $1`, u); err != nil {
+	}
+	for _, id := range images {
+		if err := record(mediaTeamImage, id); err != nil {
 			return err
 		}
-		// Someone else's message may show one of these photos: it loses it.
-		if _, err := tx.Exec(ctx, "UPDATE team_messages SET image = NULL WHERE image IN (SELECT id FROM team_images WHERE user_id = $1)", u); err != nil {
+	}
+	if avatar != nil {
+		if err := record(mediaAvatar, *avatar); err != nil {
 			return err
 		}
-		rows, _ := tx.Query(ctx, "DELETE FROM team_images WHERE user_id = $1 RETURNING id", u)
-		var err error
-		if images, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-			return err
+	}
+	return nil
+}
+
+// deleteSubjectTx is the shared cleanup for DELETE /v1/me and verified user.deleted webhooks:
+// serialized with provisioning by the subject advisory lock, it removes the account if present,
+// records the minimal deletion time/subject association, and returns the file identifiers to remove.
+func deleteSubjectTx(ctx context.Context, tx pgx.Tx, issuer, sub string, deletedAt time.Time) (userID int64, media []pendingMedia, err error) {
+	if err := lockSubject(ctx, tx, issuer, sub); err != nil {
+		return 0, nil, err
+	}
+	return deleteSubjectLockedTx(ctx, tx, issuer, sub, deletedAt)
+}
+
+// deleteSubjectLockedTx is deleteSubjectTx after the caller holds the subject advisory lock.
+func deleteSubjectLockedTx(ctx context.Context, tx pgx.Tx, issuer, sub string, deletedAt time.Time) (userID int64, media []pendingMedia, err error) {
+	err = tx.QueryRow(ctx, `SELECT id FROM users WHERE polaris_issuer = $1 AND polaris_sub = $2 FOR UPDATE`, issuer, sub).Scan(&userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		userID, err = 0, nil
+	} else if err != nil {
+		return 0, nil, err
+	}
+	if userID != 0 {
+		if err := cleanupUserTx(ctx, tx, userID, issuer, sub); err != nil {
+			return 0, nil, err
 		}
-		rows, _ = tx.Query(ctx, "DELETE FROM sync_photos WHERE user_id = $1 RETURNING id", u)
-		if photos, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-			return err
+		if _, err := tx.Exec(ctx, `INSERT INTO polaris_deletions (issuer, sub, deleted_at) VALUES ($1, $2, $3)
+			ON CONFLICT (issuer, sub) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`, issuer, sub, deletedAt); err != nil {
+			return 0, nil, err
 		}
-		if _, err := tx.Exec(ctx, "UPDATE teams SET initiator = NULL WHERE initiator = $1", u); err != nil {
-			return err
+	} else {
+		if _, err := tx.Exec(ctx, `INSERT INTO polaris_deletions (issuer, sub, deleted_at) VALUES ($1, $2, $3)
+			ON CONFLICT (issuer, sub) DO NOTHING`, issuer, sub, deletedAt); err != nil {
+			return 0, nil, err
 		}
-		// Sessions, synced tracks, 标注组 and 标注, memberships and positions go with it (ON DELETE CASCADE).
-		if err := tx.QueryRow(ctx, "DELETE FROM users WHERE id = $1 RETURNING avatar", u).Scan(&avatar); !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
+	}
+	rows, err := tx.Query(ctx, `SELECT kind, id FROM pending_media_deletions WHERE issuer = $1 AND sub = $2 ORDER BY kind, id`, issuer, sub)
+	if err != nil {
+		return 0, nil, err
+	}
+	media, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (m pendingMedia, err error) {
+		err = r.Scan(&m.Kind, &m.ID)
+		return m, err
+	})
+	return userID, media, err
+}
+
+func removeOneFile(path string) error {
+	if path == "" {
 		return nil
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// removeMedia deletes the pending files of (issuer, sub) and drops their durable identifiers only
+// after each file is gone. A failed removal keeps its identifier for a retry and reports failure.
+func (s *server) removeMedia(ctx context.Context, issuer, sub string, media []pendingMedia) error {
+	var firstErr error
+	for _, m := range media {
+		var err error
+		switch m.Kind {
+		case mediaSyncPhoto:
+			if s.cloud == nil {
+				err = errors.New("cloud media unavailable")
+			} else {
+				err = removeOneFile(s.cloud.photoPath(m.ID))
+			}
+		case mediaTeamImage:
+			if s.teams == nil {
+				err = errors.New("team media unavailable")
+			} else {
+				orig, thumb := s.teams.imagePaths(m.ID)
+				if e := removeOneFile(orig); e != nil {
+					err = e
+				}
+				if e := removeOneFile(thumb); e != nil && err == nil {
+					err = e
+				}
+			}
+		case mediaAvatar:
+			if s.teams == nil {
+				err = errors.New("team media unavailable")
+			} else {
+				err = removeOneFile(s.teams.avatarPath(m.ID))
+			}
+		default:
+			err = fmt.Errorf("unknown media kind %q", m.Kind)
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if _, err := s.cloud.db.Exec(ctx, `DELETE FROM pending_media_deletions WHERE issuer = $1 AND sub = $2 AND kind = $3 AND id = $4`,
+			issuer, sub, m.Kind, m.ID); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (s *server) pendingMedia(ctx context.Context, issuer, sub string) (media []pendingMedia, err error) {
+	rows, err := s.cloud.db.Query(ctx, `SELECT kind, id FROM pending_media_deletions WHERE issuer = $1 AND sub = $2 ORDER BY kind, id`, issuer, sub)
+	if err != nil {
+		return nil, err
+	}
+	media, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (m pendingMedia, err error) {
+		err = r.Scan(&m.Kind, &m.ID)
+		return m, err
+	})
+	return media, err
+}
+
+func (s *server) disconnectUser(id int64) {
+	if id != 0 && s.teams != nil {
+		s.teams.disconnectUser(id)
+	}
+}
+
+// DeleteMe is 注销山应账号: everything of the caller's goes, their 队伍对话 messages stay as 已注销用户 with
+// the content removed, and teams they started lose their 发起人 (nobody can 结束行程; the last one out ends it).
+// A repeated DELETE from the deleted subject only retries pending file removals.
+func (s *server) DeleteMe(ctx context.Context, _ api.DeleteMeRequestObject) (api.DeleteMeResponseObject, error) {
+	id := identityOf(ctx)
+	if id.UserID == 0 {
+		media, err := s.pendingMedia(ctx, id.Issuer, id.Sub)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.removeMedia(ctx, id.Issuer, id.Sub, media); err != nil {
+			log.Printf("delete retry: %v", err)
+			return api.DeleteMe503JSONResponse{DataUnavailableJSONResponse: api.DataUnavailableJSONResponse{Error: api.ErrorCodeDataUnavailable}}, nil
+		}
+		return api.DeleteMe204Response{}, nil
+	}
+	var userID int64
+	var media []pendingMedia
+	err := pgx.BeginFunc(ctx, s.cloud.db, func(tx pgx.Tx) error {
+		var err error
+		userID, media, err = deleteSubjectTx(ctx, tx, id.Issuer, id.Sub, time.Now().UTC())
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	for _, id := range photos {
-		os.Remove(s.cloud.photoPath(id))
-	}
-	for _, id := range images {
-		orig, thumb := s.teams.imagePaths(id)
-		os.Remove(orig)
-		os.Remove(thumb)
-	}
-	if avatar != nil {
-		os.Remove(s.teams.avatarPath(*avatar))
+	s.disconnectUser(userID)
+	if err := s.removeMedia(ctx, id.Issuer, id.Sub, media); err != nil {
+		log.Printf("delete media: %v", err)
+		return api.DeleteMe503JSONResponse{DataUnavailableJSONResponse: api.DataUnavailableJSONResponse{Error: api.ErrorCodeDataUnavailable}}, nil
 	}
 	return api.DeleteMe204Response{}, nil
 }

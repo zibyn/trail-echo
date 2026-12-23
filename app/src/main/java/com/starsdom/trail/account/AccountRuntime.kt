@@ -44,8 +44,9 @@ object AccountRuntime {
     val environment = "${BuildConfig.API_URL}|${BuildConfig.POLARIS_ISSUER}"
     val session = AccountSession(polaris, environment, AccountCacheStore(prefs))
     val net = trailClient(prefs)
-    val signIn = PolarisSignIn(polaris, session) { token: String ->
-      net.postMe(block = { bearerAuth(token) }).body()
+    val signIn = PolarisSignIn(polaris, session) { token: String, idToken: String? ->
+      // The ID token is login proof for provisioning only: never a Bearer credential, never logged.
+      net.postMe(xPolarisIdToken = idToken?.takeIf { it.isNotBlank() }, block = { bearerAuth(token) }).body()
     }
     return Runtime(session, signIn)
   }

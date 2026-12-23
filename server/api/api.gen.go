@@ -20,7 +20,8 @@ import (
 )
 
 const (
-	BearerAuthScopes bearerAuthContextKey = "bearerAuth.Scopes"
+	BearerAuthScopes     bearerAuthContextKey     = "bearerAuth.Scopes"
+	PolarisWebhookScopes polarisWebhookContextKey = "polarisWebhook.Scopes"
 )
 
 // Defines values for Datum.
@@ -46,6 +47,7 @@ func (e Datum) Valid() bool {
 
 // Defines values for ErrorCode.
 const (
+	ErrorCodeAccountDeleted     ErrorCode = "account_deleted"
 	ErrorCodeClientOutdated     ErrorCode = "client_outdated"
 	ErrorCodeDailyQuotaExceeded ErrorCode = "daily_quota_exceeded"
 	ErrorCodeDataUnavailable    ErrorCode = "data_unavailable"
@@ -58,6 +60,7 @@ const (
 	ErrorCodeNotInitiator       ErrorCode = "not_initiator"
 	ErrorCodePhotoQuotaExceeded ErrorCode = "photo_quota_exceeded"
 	ErrorCodeRateLimited        ErrorCode = "rate_limited"
+	ErrorCodeReauthRequired     ErrorCode = "reauth_required"
 	ErrorCodeRegionTooLarge     ErrorCode = "region_too_large"
 	ErrorCodeRegionUnsupported  ErrorCode = "region_unsupported"
 	ErrorCodeSmsTooFrequent     ErrorCode = "sms_too_frequent"
@@ -71,6 +74,8 @@ const (
 // Valid indicates whether the value is a known member of the ErrorCode enum.
 func (e ErrorCode) Valid() bool {
 	switch e {
+	case ErrorCodeAccountDeleted:
+		return true
 	case ErrorCodeClientOutdated:
 		return true
 	case ErrorCodeDailyQuotaExceeded:
@@ -94,6 +99,8 @@ func (e ErrorCode) Valid() bool {
 	case ErrorCodePhotoQuotaExceeded:
 		return true
 	case ErrorCodeRateLimited:
+		return true
+	case ErrorCodeReauthRequired:
 		return true
 	case ErrorCodeRegionTooLarge:
 		return true
@@ -1049,6 +1056,9 @@ type ClientVersion = int
 // DeviceId defines model for DeviceId.
 type DeviceId = string
 
+// PolarisIdToken defines model for PolarisIdToken.
+type PolarisIdToken = string
+
 // TeamId defines model for TeamId.
 type TeamId = int64
 
@@ -1075,6 +1085,9 @@ type Unauthorized = Error
 
 // bearerAuthContextKey is the context key for bearerAuth security scheme
 type bearerAuthContextKey string
+
+// polarisWebhookContextKey is the context key for polarisWebhook security scheme
+type polarisWebhookContextKey string
 
 // PostAuthCodeParams defines parameters for PostAuthCode.
 type PostAuthCodeParams struct {
@@ -1122,6 +1135,9 @@ type GetMeParams struct {
 type PostMeParams struct {
 	XDeviceId      *DeviceId      `json:"X-Device-Id,omitempty"`
 	XClientVersion *ClientVersion `json:"X-Client-Version,omitempty"`
+
+	// XPolarisIdToken Polaris-signed ID token proving a fresh login after deletion; only used for POST /v1/me account opening, never as a bearer token and never logged
+	XPolarisIdToken *PolarisIdToken `json:"X-Polaris-Id-Token,omitempty"`
 }
 
 // DeleteMeAvatarParams defines parameters for DeleteMeAvatar.
@@ -1342,6 +1358,12 @@ type GetWeatherParams struct {
 	XClientVersion *ClientVersion `json:"X-Client-Version,omitempty"`
 }
 
+// PostPolarisWebhookParams defines parameters for PostPolarisWebhook.
+type PostPolarisWebhookParams struct {
+	XDeviceId      *DeviceId      `json:"X-Device-Id,omitempty"`
+	XClientVersion *ClientVersion `json:"X-Client-Version,omitempty"`
+}
+
 // PostAuthCodeJSONRequestBody defines body for PostAuthCode for application/json ContentType.
 type PostAuthCodeJSONRequestBody = CodeRequest
 
@@ -1395,7 +1417,7 @@ type ServerInterface interface {
 	// GetHealth Liveness plus database/PostGIS reachability
 	// (GET /health)
 	GetHealth(w http.ResponseWriter, r *http.Request, params GetHealthParams)
-	// DeleteMe 注销账号 (spec §2.12)
+	// DeleteMe 注销山应账号 (spec §2.12); keeps the Polaris identity and local data
 	// (DELETE /me)
 	DeleteMe(w http.ResponseWriter, r *http.Request, params DeleteMeParams)
 	// GetMe The caller's Trail Echo account (read-only)
@@ -1497,6 +1519,9 @@ type ServerInterface interface {
 	// GetWeather 天气 (spec §2.9) at one place, a week hour by hour from the current hour
 	// (GET /weather)
 	GetWeather(w http.ResponseWriter, r *http.Request, params GetWeatherParams)
+	// PostPolarisWebhook Signed Polaris user event delivery (ADR 0004 dedicated auth)
+	// (POST /webhooks/polaris)
+	PostPolarisWebhook(w http.ResponseWriter, r *http.Request, params PostPolarisWebhookParams)
 }
 
 // ServerInterfaceWrapper converts contexts to parameters.
@@ -2027,6 +2052,25 @@ func (siw *ServerInterfaceWrapper) PostMe(w http.ResponseWriter, r *http.Request
 		}
 
 		params.XClientVersion = &XClientVersion
+
+	}
+
+	// ------------- Optional header parameter "X-Polaris-Id-Token" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Polaris-Id-Token")]; found {
+		var XPolarisIdToken PolarisIdToken
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Polaris-Id-Token", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Polaris-Id-Token", valueList[0], &XPolarisIdToken, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Polaris-Id-Token", Err: err})
+			return
+		}
+
+		params.XPolarisIdToken = &XPolarisIdToken
 
 	}
 
@@ -4453,6 +4497,72 @@ func (siw *ServerInterfaceWrapper) GetWeather(w http.ResponseWriter, r *http.Req
 	handler.ServeHTTP(w, r)
 }
 
+// PostPolarisWebhook operation middleware
+func (siw *ServerInterfaceWrapper) PostPolarisWebhook(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, PolarisWebhookScopes, []string{})
+
+	r = r.WithContext(ctx)
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params PostPolarisWebhookParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "X-Device-Id" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Device-Id")]; found {
+		var XDeviceId DeviceId
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Device-Id", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Device-Id", valueList[0], &XDeviceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Device-Id", Err: err})
+			return
+		}
+
+		params.XDeviceId = &XDeviceId
+
+	}
+
+	// ------------- Optional header parameter "X-Client-Version" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Client-Version")]; found {
+		var XClientVersion ClientVersion
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Client-Version", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Client-Version", valueList[0], &XClientVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Client-Version", Err: err})
+			return
+		}
+
+		params.XClientVersion = &XClientVersion
+
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostPolarisWebhook(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 type UnescapedCookieParamError struct {
 	ParamName string
 	Err       error
@@ -4613,6 +4723,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/teams/{id}/messages", wrapper.PostTeamMessage)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/teams/{id}/images", wrapper.PostTeamImage)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/teams/{id}/images/{image}", wrapper.GetTeamImage)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/webhooks/polaris", wrapper.PostPolarisWebhook)
 
 	return m
 }
@@ -8229,6 +8340,92 @@ func (response GetWeather503JSONResponse) VisitGetWeatherResponse(w http.Respons
 	return err
 }
 
+type PostPolarisWebhookRequestObject struct {
+	Params PostPolarisWebhookParams
+}
+
+type PostPolarisWebhookResponseObject interface {
+	VisitPostPolarisWebhookResponse(w http.ResponseWriter) error
+}
+
+type PostPolarisWebhook204Response struct {
+}
+
+func (response PostPolarisWebhook204Response) VisitPostPolarisWebhookResponse(w http.ResponseWriter) error {
+	w.WriteHeader(204)
+	return nil
+}
+
+type PostPolarisWebhook400JSONResponse Error
+
+func (response PostPolarisWebhook400JSONResponse) VisitPostPolarisWebhookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostPolarisWebhook401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response PostPolarisWebhook401JSONResponse) VisitPostPolarisWebhookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostPolarisWebhook426JSONResponse struct{ ClientOutdatedJSONResponse }
+
+func (response PostPolarisWebhook426JSONResponse) VisitPostPolarisWebhookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(426)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostPolarisWebhook500JSONResponse struct{ InternalJSONResponse }
+
+func (response PostPolarisWebhook500JSONResponse) VisitPostPolarisWebhookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostPolarisWebhook503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostPolarisWebhook503JSONResponse) VisitPostPolarisWebhookResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 // StrictServerInterface represents all server handlers.
 type StrictServerInterface interface {
 	// PostAuthCode Disabled; Polaris is the only login path (was a +86 SMS code request)
@@ -8249,7 +8446,7 @@ type StrictServerInterface interface {
 	// GetHealth Liveness plus database/PostGIS reachability
 	// (GET /health)
 	GetHealth(ctx context.Context, request GetHealthRequestObject) (GetHealthResponseObject, error)
-	// DeleteMe 注销账号 (spec §2.12)
+	// DeleteMe 注销山应账号 (spec §2.12); keeps the Polaris identity and local data
 	// (DELETE /me)
 	DeleteMe(ctx context.Context, request DeleteMeRequestObject) (DeleteMeResponseObject, error)
 	// GetMe The caller's Trail Echo account (read-only)
@@ -8351,6 +8548,9 @@ type StrictServerInterface interface {
 	// GetWeather 天气 (spec §2.9) at one place, a week hour by hour from the current hour
 	// (GET /weather)
 	GetWeather(ctx context.Context, request GetWeatherRequestObject) (GetWeatherResponseObject, error)
+	// PostPolarisWebhook Signed Polaris user event delivery (ADR 0004 dedicated auth)
+	// (POST /webhooks/polaris)
+	PostPolarisWebhook(ctx context.Context, request PostPolarisWebhookRequestObject) (PostPolarisWebhookResponseObject, error)
 }
 
 type StrictHandlerFunc func(ctx context.Context, w http.ResponseWriter, r *http.Request, request any) (any, error)
@@ -9532,6 +9732,32 @@ func (sh *strictHandler) GetWeather(w http.ResponseWriter, r *http.Request, para
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(GetWeatherResponseObject); ok {
 		if err := validResponse.VisitGetWeatherResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// PostPolarisWebhook operation middleware
+func (sh *strictHandler) PostPolarisWebhook(w http.ResponseWriter, r *http.Request, params PostPolarisWebhookParams) {
+	var request PostPolarisWebhookRequestObject
+
+	request.Params = params
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.PostPolarisWebhook(ctx, request.(PostPolarisWebhookRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "PostPolarisWebhook")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(PostPolarisWebhookResponseObject); ok {
+		if err := validResponse.VisitPostPolarisWebhookResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

@@ -14,6 +14,7 @@ import io.ktor.client.engine.mock.MockRequestHandleScope
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.header
 import io.ktor.client.request.HttpResponseData
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -37,8 +38,11 @@ class PolarisSignInTest {
   private val api = FakeApi()
   private val polaris = polarisServer.auth()
   private val session = AccountSession(polaris, "test", MemoryAccountCache())
-  private val signIn = PolarisSignIn(polaris, session) { token ->
-    api.baseApi().postMe(block = { bearerAuth(token) }).body()
+  private val signIn = PolarisSignIn(polaris, session) { token, idToken ->
+    api.baseApi().postMe(block = {
+      bearerAuth(token)
+      if (!idToken.isNullOrBlank()) header("X-Polaris-Id-Token", idToken)
+    }).body()
   }
 
   @Test
@@ -165,6 +169,29 @@ class PolarisSignInTest {
     assertEquals(2, api.requests.size)
     assertEquals(1, polarisServer.calls("/token"))
     assertEquals(2, polarisServer.calls("/v1/auth/challenge"))
+  }
+
+  @Test
+  fun reauthRequiredStopsRetryAndSignsOutForAFreshLogin() = runTest {
+    polarisServer.handlers["/altcha/challenge"] = { json(SOLVABLE_CHALLENGE) }
+    polarisServer.handlers["/v1/auth/challenge"] = { form ->
+      when {
+        form["identifier"] == "+8613800138000" -> json(
+          """{"error":"insufficient_authorization","auth_session":"s1","next":"code"}""", HttpStatusCode.Forbidden,
+        )
+        form["auth_session"] == "s1" && form["code"] == "123456" -> json("""{"authorization_code":"c1"}""")
+        else -> error("unexpected challenge: $form")
+      }
+    }
+    polarisServer.handlers["/token"] = { json(tokens(1)) }
+    api.handler = { json("""{"error":"reauth_required"}""", HttpStatusCode.Unauthorized) }
+
+    signIn.sendCode("13800138000", "v1")
+    val failed = assertIs<SignInState.ProvisionFailed>(signIn.verifyCode("123456"))
+    assertEquals("reauth_required", failed.error.code)
+    assertEquals(null, session.account.value)
+    assertEquals(null, polarisServer.store.value)
+    assertEquals("invalid_session", assertFails { signIn.retryProvision() }.let { (it as OfflineError).code })
   }
 
   @Test
@@ -518,6 +545,7 @@ class PolarisSignInTest {
     api.handler = { req ->
       assertEquals("/v1/me", req.url.encodedPath)
       assertEquals("Bearer at1", req.headers[HttpHeaders.Authorization])
+      assertEquals("id1", req.headers["X-Polaris-Id-Token"])
       json("""{"id":42,"nickname":"岩羊27"}""")
     }
 

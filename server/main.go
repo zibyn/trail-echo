@@ -198,7 +198,9 @@ func withMiddleware(next http.Handler, minClient int) http.Handler {
 			}
 		}
 		limit := int64(1 << 20)
-		if r.URL.Path == "/v1/sync" { // a long track's points
+		if r.URL.Path == "/v1/webhooks/polaris" { // verified Standard Webhooks raw body
+			limit = maxWebhookBody
+		} else if r.URL.Path == "/v1/sync" { // a long track's points
 			limit = 32 << 20
 		}
 		if strings.HasPrefix(r.URL.Path, "/v1/teams/") && strings.HasSuffix(r.URL.Path, "/track") { // a 队伍轨迹's, up to 50 000

@@ -178,7 +178,7 @@ func polarisTestServer(t *testing.T, op *fakePolaris) (http.Handler, *pgxpool.Po
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
-	if _, err := db.Exec(ctx, "DROP TABLE IF EXISTS legacy_refs, public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE; DROP SEQUENCE IF EXISTS sync_rev;"+usersSchema+teamsSchema+syncSchema+publicTracksSchema); err != nil {
+	if _, err := db.Exec(ctx, "DROP TABLE IF EXISTS polaris_webhook_events, pending_media_deletions, polaris_approved_sids, polaris_deletions, legacy_refs, public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE; DROP SEQUENCE IF EXISTS sync_rev;"+usersSchema+teamsSchema+syncSchema+publicTracksSchema); err != nil {
 		t.Fatal(err)
 	}
 	auth, err := newPolarisAuth(op.URL, testAudience, testClientID)
@@ -314,7 +314,7 @@ func TestPolarisMeUsersSchemaMigratesSafely(t *testing.T) {
 	}
 	defer db.Close()
 	reset := func() {
-		if _, err := db.Exec(ctx, "DROP TABLE IF EXISTS legacy_refs, public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE; DROP SEQUENCE IF EXISTS sync_rev;"); err != nil {
+		if _, err := db.Exec(ctx, "DROP TABLE IF EXISTS polaris_webhook_events, pending_media_deletions, polaris_approved_sids, polaris_deletions, legacy_refs, public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE; DROP SEQUENCE IF EXISTS sync_rev;"); err != nil {
 			t.Fatal(err)
 		}
 	}

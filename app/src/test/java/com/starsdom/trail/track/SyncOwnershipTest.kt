@@ -858,6 +858,32 @@ class SyncOwnershipTest {
     assertEquals(8L, prefs.getLong(PREF_SYNC_CURSOR, 0))
   }
 
+  // A confirmed account_deleted result from the server stops uploading, keeps the local data and
+  // ownership fact for 05's reopen consent, clears the account association, and schedules no retry.
+  @Test fun accountDeletedResultStopsSyncAndClearsAssociation() {
+    answer = { respond("""{"error":"account_deleted"}""", HttpStatusCode.Unauthorized, headersOf(HttpHeaders.ContentType, "application/json")) }
+    db.importTrack(line, "本机轨迹", emptyList(), 0)
+    val acct = signIn(23, "癸", "+86 138****0023")
+    assertEquals(SyncPermission.Enabled, CloudSync.onSignedIn(app, acct))
+    val task = queued.last { !it.ran && !it.cancelled }
+    task.ran = true
+    task.task()
+
+    assertFalse(CloudSync.failed.value)
+    assertFalse(prefs.getBoolean(PREF_SYNC, true))
+    assertTrue(prefs.getBoolean(PREF_SYNC_DELETED, false))
+    assertEquals(SyncOwnership(ENV, 23), CloudSync.ownership(app))
+    assertEquals(listOf("本机轨迹"), db.pendingTracks().map { it.name })
+    assertNull(session.account.value)
+    assertTrue(queued.none { !it.cancelled && !it.ran })
+    val requestsBefore = requests.size
+    val queuedBefore = queued.size
+    CloudSync.request(app)
+    runQueued()
+    assertEquals(requestsBefore, requests.size)
+    assertEquals(queuedBefore, queued.size)
+  }
+
   private companion object {
     const val ENV = "https://api.test|https://auth.test"
   }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // memUsers is userStore in memory, keyed by the verified Polaris (issuer, sub).
@@ -22,7 +23,7 @@ func newMemUsers() *memUsers { return &memUsers{ids: map[string]int64{}} }
 
 func identityKeyOf(issuer, sub string) string { return issuer + "\x00" + sub }
 
-func (m *memUsers) provision(_ context.Context, issuer, sub string) (user, error) {
+func (m *memUsers) provision(_ context.Context, issuer, sub, _ string, _ *time.Time) (user, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.ids == nil {
@@ -37,6 +38,13 @@ func (m *memUsers) provision(_ context.Context, issuer, sub string) (user, error
 	id := int64(len(m.nicknames))
 	return user{id, m.nicknames[id-1], m.avatars[id-1]}, nil
 }
+
+func (m *memUsers) accountState(_ context.Context, issuer, sub, _ string) (accountState, error) {
+	u, ok, err := m.byIdentity(context.Background(), issuer, sub)
+	return accountState{user: u, found: ok}, err
+}
+
+func (m *memUsers) isDeleted(context.Context, string, string) (bool, error) { return false, nil }
 
 func (m *memUsers) byIdentity(_ context.Context, issuer, sub string) (user, bool, error) {
 	m.mu.Lock()

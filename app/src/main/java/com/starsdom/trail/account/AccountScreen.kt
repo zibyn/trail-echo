@@ -583,9 +583,10 @@ private fun ColumnScope.LoginForm(forTeam: Boolean, signIn: PolarisSignIn, onLog
       TextButton({ resetChallenge() }, enabled = !busy) { Text(stringResource(R.string.cancel)) }
     }
     current is SignInState.ProvisionFailed -> {
+      val retryable = current.error.code != "reauth_required" && current.error.code != "account_deleted"
       PageError(
         context.errorText(R.string.result_login_failed, current.error.code),
-        if (!busy) ({ runOp(false) { signIn.retryProvision() } }) else null,
+        if (!busy && retryable) ({ runOp(false) { signIn.retryProvision() } }) else null,
         Modifier.padding(top = Space.L),
       )
       if (busy) Box(Modifier.fillMaxWidth().heightIn(min = 56.dp), contentAlignment = Alignment.Center) { Spinner() }
@@ -673,6 +674,7 @@ private fun DeleteAccountSheet(delete: suspend () -> Unit, onDeleted: () -> Unit
     }
   }
   ActionSheet(stringResource(R.string.delete_account), modifier, onCancel) {
+    Text(stringResource(R.string.delete_only_trail_echo), Modifier.padding(bottom = Space.XS), style = MaterialTheme.typography.bodyLarge)
     for ((icon, text) in listOf(
       R.drawable.cloud_off_wght500_24px to R.string.delete_cloud,
       R.drawable.public_wght500_24px to R.string.delete_public,

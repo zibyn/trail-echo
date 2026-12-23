@@ -177,3 +177,38 @@ curl -X DELETE "$ISSUER/v1/management/apis/urn:polaris:management-api/roles/migr
 5. 模拟超时/429/断连和“远端已创建、本地未写入”后重跑 `apply`，确认续跑与恢复且不新建第二份。
 6. 再执行一次 `apply`，确认 `added=0`、`rebound=0`；执行 `check`，确认总数守恒、逐项结论正确且退出 0（`loginGate="open"`）。
 7. 引入冲突后确认 `check` 退出非零，旧数据仍可经原绑定/原始行恢复；撤销临时 M2M 权限并清除秘密。
+
+## 07 删除通知运维（Polaris `user.deleted`）
+
+### 配置
+
+- 在 Polaris 为山应原生 public Application 单独配置 Webhook URL：`https://<API_HOST>/v1/webhooks/polaris` 和**独立**的签名密钥；不要与其他 Application 共用密钥，密钥不进入仓库、APK、日志或错误输出。
+- 山应线上 API 只新增服务端环境变量 `POLARIS_WEBHOOK_SECRET`（值就是该 Application 的 webhook secret，支持 `whsec_<base64>`，与 Polaris 签名实现一致）；`POLARIS_ISSUER` 必须就是这份密钥所属的 issuer。事件只按 `(POLARIS_ISSUER, data.sub)` 处理，不按手机号匹配，也不为未知主体创建账号。
+- `POST /v1/webhooks/polaris` 不使用 bearer 鉴权（契约中声明专用 `polarisWebhook` 认证）；只接受 Standard Webhooks 签名的原始正文，正文上限 64 KiB，校验 `webhook-id`、`webhook-timestamp`（5 分钟窗口）和 `webhook-signature` 后才解析 `type/timestamp/data/sub`。坏签名、过期时间不清理；未知事件 2xx；重复成功 2xx；处理失败返回 5xx 供 Polaris 重试。
+
+### `webhook.failed` 告警
+
+Polaris 对非 2xx 投递从 1 分钟起退避，约 12 次（约一天）后放弃，并在 Polaris 审计中写入 `webhook.failed`（含该 Application 与主体 `sub`）。运维必须监控 Polaris 审计/日志中的 `webhook.failed` 并告警，同时监控山应 API 日志里的 `polaris webhook user.deleted` 和 `/v1/webhooks/polaris` 的 5xx。收到 `webhook.failed` 说明自动投递已停止，需要按下面流程按主体核对并补偿；不要按手机号批量处理。
+
+### 按主体核对与补偿演练（隔离环境、合成主体）
+
+只读核对（`<POLARIS_ISSUER>` 换成部署值，`<SUB>` 换成告警中的主体）：
+
+```sql
+SELECT id, nickname, created_at FROM users
+WHERE polaris_issuer = '<POLARIS_ISSUER>' AND polaris_sub = '<SUB>';          -- 应无残留账号
+SELECT deleted_at FROM polaris_deletions
+WHERE issuer = '<POLARIS_ISSUER>' AND sub = '<SUB>';                          -- 最小删除时间关联
+SELECT kind, id FROM pending_media_deletions
+WHERE issuer = '<POLARIS_ISSUER>' AND sub = '<SUB>';                          -- 待重试的文件标识
+SELECT event_id, cleaned_at, processed_at FROM polaris_webhook_events
+WHERE issuer = '<POLARIS_ISSUER>' AND sub = '<SUB>';                          -- 幂等状态
+```
+
+演练与补偿步骤：
+
+1. 在一次性实例用合成主体创建账号、同步轨迹和照片、加队伍并在两台设备保持登录，然后从 Polaris 触发账号删除。
+2. 制造一次投递失败（例如让媒体目录暂时不可写）：确认首次投递返回 5xx，旧访问令牌立即得到 401 `account_deleted`，账号与云端数据已在事务中清除，`pending_media_deletions` 仍保留文件标识，Polaris 自动退避重试；重试不会丢失标识或报告完成。
+3. 恢复媒体可写并等待 Polaris 重试：确认返回 2xx、`pending_media_deletions` 清空、媒体文件已删除；已重新认证的新账号不会被同一事件的迟到重试误删（按 `event_id` + 主体幂等）。
+4. 模拟 `webhook.failed`（投递已放弃）：先按上面的 SQL 核对 `users` 是否仍有该 `sub`，必要时只读核对 Polaris Management API 确认该 `sub` 已删除；确认后用受控运维机以 `POLARIS_WEBHOOK_SECRET` 对同 issuer 的端点重发一条带**新** `webhook-id` 的已签名 `user.deleted`（原事件已重试过，新 ID 会重新触发同一幂等清理），核对账号、公开轨迹、队伍媒体与文件均清除，并记录事件 ID。不要手工把 `polaris_deletions.deleted_at` 改早；重开必须依赖删除后新登录的 ID token `auth_time` 严格晚于该时间。
+5. 核对重开：用旧设备/旧 `sid` 刷新得到的访问令牌访问应得到 401 `account_deleted`；只有删除后重新登录得到的 `sid` 及匹配的 ID token 登录证明可开通新的空账号，本机同步仍需按 05 提示确认。记录主体 `sub`、事件 ID、投递状态、清理结果和重开结果；真实用户数据不得用于演练。

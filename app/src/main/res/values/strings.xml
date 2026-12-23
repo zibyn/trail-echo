@@ -148,6 +148,8 @@
   <string name="reason_not_initiator">只有发起人可以结束行程</string>
   <string name="reason_team_ended">行程已结束</string>
   <string name="reason_logged_out">登录已过期</string>
+  <string name="reason_account_deleted">账号已注销</string>
+  <string name="reason_relogin_required">需要重新登录</string>
   <string name="reason_phone">手机号不对</string>
   <string name="reason_code">验证码不对</string>
   <string name="reason_sms_frequent">获取太频繁 · 1 分钟后再试</string>
@@ -437,6 +439,7 @@
   <string name="delete_public">公开轨迹从周边路网撤下</string>
   <string name="delete_team">退出队伍</string>
   <string name="delete_local_kept">本机轨迹会保留</string>
+  <string name="delete_only_trail_echo">只注销山应，保留 Polaris 账号和本机轨迹</string>
   <string name="delete_confirm">注销</string>
   <string name="delete_armed">再点一次注销</string>
   <!-- 关于 (C6-51…54) -->

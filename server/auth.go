@@ -15,9 +15,12 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -55,6 +58,38 @@ CREATE TABLE IF NOT EXISTS sessions (
 	token_hash bytea PRIMARY KEY,
 	user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,
 	created_at timestamptz NOT NULL DEFAULT now()
+);
+-- 注销账号 (07): the minimal subject -> deletion time association kept for re-login checks.
+CREATE TABLE IF NOT EXISTS polaris_deletions (
+	issuer text NOT NULL,
+	sub text NOT NULL,
+	deleted_at timestamptz NOT NULL,
+	PRIMARY KEY (issuer, sub)
+);
+-- 07: approved session ids per account generation; ON DELETE CASCADE clears them on deletion.
+CREATE TABLE IF NOT EXISTS polaris_approved_sids (
+	user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+	sid text NOT NULL,
+	approved_at timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (user_id, sid)
+);
+-- 07: Polaris webhook deliveries, idempotent by event id and subject; cleaned_at survives a
+-- media-removal retry so a late retry never deletes a newly opened account.
+CREATE TABLE IF NOT EXISTS polaris_webhook_events (
+	event_id text NOT NULL,
+	issuer text NOT NULL,
+	sub text NOT NULL,
+	cleaned_at timestamptz,
+	processed_at timestamptz,
+	PRIMARY KEY (event_id, issuer, sub)
+);
+-- 07: file identifiers are kept until removal succeeds, so a retry never loses them.
+CREATE TABLE IF NOT EXISTS pending_media_deletions (
+	issuer text NOT NULL,
+	sub text NOT NULL,
+	kind text NOT NULL,
+	id text NOT NULL,
+	PRIMARY KEY (issuer, sub, kind, id)
 );`
 
 type user struct {
@@ -63,13 +98,27 @@ type user struct {
 	avatar   *string
 }
 
+// accountState is what the bearer middleware needs to know about a verified subject.
+type accountState struct {
+	user         user
+	found        bool
+	deleted      bool // a deletion record exists for the subject
+	sidApproved  bool // the token's session was approved for the current account generation
+	pendingMedia bool // file identifiers are waiting for a retry of the cleanup
+}
+
 // userStore keeps Trail Echo accounts bound to Polaris identities; pgUsers in production, in memory in tests.
 type userStore interface {
 	// provision returns the account bound to (issuer, sub), creating one with a default nickname if none.
-	// Repeated calls never change the profile.
-	provision(ctx context.Context, issuer, sub string) (user, error)
+	// Repeated calls never change the profile. When the subject has a deletion record, proofAuthTime must be
+	// strictly later than that time (else errReauthRequired). The session id is approved for the account.
+	provision(ctx context.Context, issuer, sub, sid string, proofAuthTime *time.Time) (user, error)
 	// byIdentity returns the account bound to (issuer, sub), if any.
 	byIdentity(ctx context.Context, issuer, sub string) (user, bool, error)
+	// accountState returns the account and deletion/sid state for a verified subject and session.
+	accountState(ctx context.Context, issuer, sub, sid string) (accountState, error)
+	// isDeleted reports whether a deletion record exists for (issuer, sub).
+	isDeleted(ctx context.Context, issuer, sub string) (bool, error)
 	setNickname(ctx context.Context, id int64, name string) error
 	// setAvatar sets id's 头像 (nil: none) and returns the one it had.
 	setAvatar(ctx context.Context, id int64, avatar *string) (old *string, err error)
@@ -77,18 +126,71 @@ type userStore interface {
 
 type pgUsers struct{ db *pgxpool.Pool }
 
-func (p pgUsers) provision(ctx context.Context, issuer, sub string) (u user, err error) {
+// lockSubject serializes provisioning and deletion of one Polaris subject inside transactions.
+func lockSubject(ctx context.Context, tx pgx.Tx, issuer, sub string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1 || E'\n' || $2, 0))`, issuer, sub)
+	return err
+}
+
+func (p pgUsers) provision(ctx context.Context, issuer, sub, sid string, proofAuthTime *time.Time) (u user, err error) {
 	err = pgx.BeginFunc(ctx, p.db, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `INSERT INTO users (polaris_issuer, polaris_sub, nickname) VALUES ($1, $2, $3)
+		if err := lockSubject(ctx, tx, issuer, sub); err != nil {
+			return err
+		}
+		var deletedAt time.Time
+		err := tx.QueryRow(ctx, `SELECT deleted_at FROM polaris_deletions WHERE issuer = $1 AND sub = $2`, issuer, sub).Scan(&deletedAt)
+		if err == nil {
+			if proofAuthTime == nil || !proofAuthTime.After(deletedAt) {
+				return errReauthRequired
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		err = tx.QueryRow(ctx, `INSERT INTO users (polaris_issuer, polaris_sub, nickname) VALUES ($1, $2, $3)
 			ON CONFLICT (polaris_issuer, polaris_sub) DO NOTHING RETURNING id, nickname, avatar`,
 			issuer, sub, defaultNickname()).Scan(&u.id, &u.nickname, &u.avatar)
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = tx.QueryRow(ctx, `SELECT id, nickname, avatar FROM users WHERE polaris_issuer = $1 AND polaris_sub = $2`,
 				issuer, sub).Scan(&u.id, &u.nickname, &u.avatar)
 		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO polaris_approved_sids (user_id, sid) VALUES ($1, $2) ON CONFLICT DO NOTHING`, u.id, sid)
 		return err
 	})
 	return u, err
+}
+
+func (p pgUsers) accountState(ctx context.Context, issuer, sub, sid string) (st accountState, err error) {
+	err = p.db.QueryRow(ctx, `SELECT id, nickname, avatar FROM users WHERE polaris_issuer = $1 AND polaris_sub = $2`,
+		issuer, sub).Scan(&st.user.id, &st.user.nickname, &st.user.avatar)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = nil
+	} else if err != nil {
+		return st, err
+	} else {
+		st.found = true
+	}
+	if err := p.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM polaris_deletions WHERE issuer = $1 AND sub = $2)`, issuer, sub).Scan(&st.deleted); err != nil {
+		return st, err
+	}
+	if st.deleted && st.found {
+		if err := p.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM polaris_approved_sids WHERE user_id = $1 AND sid = $2)`, st.user.id, sid).Scan(&st.sidApproved); err != nil {
+			return st, err
+		}
+	}
+	if st.deleted && (!st.found || !st.sidApproved) {
+		if err := p.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pending_media_deletions WHERE issuer = $1 AND sub = $2)`, issuer, sub).Scan(&st.pendingMedia); err != nil {
+			return st, err
+		}
+	}
+	return st, nil
+}
+
+func (p pgUsers) isDeleted(ctx context.Context, issuer, sub string) (deleted bool, err error) {
+	err = p.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM polaris_deletions WHERE issuer = $1 AND sub = $2)`, issuer, sub).Scan(&deleted)
+	return deleted, err
 }
 
 func (p pgUsers) byIdentity(ctx context.Context, issuer, sub string) (u user, ok bool, err error) {
@@ -112,12 +214,103 @@ func (p pgUsers) setAvatar(ctx context.Context, id int64, avatar *string) (old *
 }
 
 type accounts struct {
-	auth  *polarisAuth
-	users userStore
+	auth    *polarisAuth
+	users   userStore
+	proof   *loginProofVerifier
+	webhook *polarisWebhook
 }
 
 func newAccounts(auth *polarisAuth, users userStore) *accounts {
-	return &accounts{auth: auth, users: users}
+	a := &accounts{auth: auth, users: users}
+	if auth != nil {
+		a.proof = newLoginProofVerifier(auth.issuer, auth.clientID)
+	}
+	if secret := os.Getenv("POLARIS_WEBHOOK_SECRET"); secret != "" {
+		a.webhook = newPolarisWebhook(secret)
+	}
+	return a
+}
+
+var (
+	errReauthRequired    = errors.New("fresh login required")
+	errInvalidLoginProof = errors.New("invalid login proof")
+)
+
+// loginProofVerifier verifies the Polaris ID token separately from access tokens. It only checks
+// the ID token as login proof for opening an account; it is never a bearer credential or logged.
+type loginProofVerifier struct {
+	issuer, clientID string
+	mu               sync.Mutex
+	verifier         *oidc.IDTokenVerifier
+}
+
+func newLoginProofVerifier(issuer, clientID string) *loginProofVerifier {
+	return &loginProofVerifier{issuer: issuer, clientID: clientID}
+}
+
+func (v *loginProofVerifier) verify(ctx context.Context, raw string, id polarisIdentity) (time.Time, error) {
+	if strings.TrimSpace(raw) == "" {
+		return time.Time{}, errInvalidLoginProof
+	}
+	v.mu.Lock()
+	if v.verifier == nil {
+		p, err := oidc.NewProvider(ctx, v.issuer)
+		if err != nil {
+			v.mu.Unlock()
+			return time.Time{}, fmt.Errorf("%w: %v", errAuthUnavailable, err)
+		}
+		v.verifier = p.Verifier(&oidc.Config{ClientID: v.clientID, SupportedSigningAlgs: []string{oidc.RS256}})
+	}
+	verifier := v.verifier
+	v.mu.Unlock()
+	tok, err := verifier.Verify(ctx, raw)
+	if err != nil {
+		if verifierUnavailable(err) {
+			return time.Time{}, fmt.Errorf("%w: %v", errAuthUnavailable, err)
+		}
+		return time.Time{}, errInvalidLoginProof
+	}
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return time.Time{}, errInvalidLoginProof
+	}
+	headerJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return time.Time{}, errInvalidLoginProof
+	}
+	var header struct {
+		Typ string `json:"typ"`
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(headerJSON, &header); err != nil {
+		return time.Time{}, errInvalidLoginProof
+	}
+	typ := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(header.Typ)), "application/")
+	if typ != "jwt" || !strings.EqualFold(header.Alg, "RS256") {
+		return time.Time{}, errInvalidLoginProof
+	}
+	var claims struct {
+		Sub      string `json:"sub"`
+		Sid      string `json:"sid"`
+		AuthTime *int64 `json:"auth_time"`
+		Iat      *int64 `json:"iat"`
+		Exp      *int64 `json:"exp"`
+	}
+	if err := tok.Claims(&claims); err != nil {
+		return time.Time{}, errInvalidLoginProof
+	}
+	if claims.Sub == "" || claims.Sid == "" || claims.Sub != id.Sub || claims.Sid != id.Sid {
+		return time.Time{}, errInvalidLoginProof
+	}
+	if claims.AuthTime == nil || *claims.AuthTime <= 0 || claims.Iat == nil || *claims.Iat <= 0 || claims.Exp == nil || *claims.Exp <= 0 {
+		return time.Time{}, errInvalidLoginProof
+	}
+	now := time.Now()
+	at := time.Unix(*claims.AuthTime, 0)
+	if at.After(now.Add(5*time.Minute)) || time.Unix(*claims.Iat, 0).After(now.Add(5*time.Minute)) {
+		return time.Time{}, errInvalidLoginProof
+	}
+	return at, nil
 }
 
 var (
@@ -136,9 +329,35 @@ func (s *server) PostAuthLogout(context.Context, api.PostAuthLogoutRequestObject
 	return api.PostAuthLogout401JSONResponse{UnauthorizedJSONResponse: oldAuthDisabled}, nil
 }
 
-func (s *server) PostMe(ctx context.Context, _ api.PostMeRequestObject) (api.PostMeResponseObject, error) {
+func (s *server) PostMe(ctx context.Context, req api.PostMeRequestObject) (api.PostMeResponseObject, error) {
 	id := identityOf(ctx)
-	u, err := s.accounts.users.provision(ctx, id.Issuer, id.Sub)
+	var proof *time.Time
+	deleted, err := s.accounts.users.isDeleted(ctx, id.Issuer, id.Sub)
+	if err != nil {
+		return nil, err
+	}
+	if deleted {
+		raw := ""
+		if req.Params.XPolarisIdToken != nil {
+			raw = strings.TrimSpace(string(*req.Params.XPolarisIdToken))
+		}
+		at, err := s.accounts.proof.verify(ctx, raw, id)
+		if err != nil {
+			if errors.Is(err, errAuthUnavailable) {
+				log.Printf("POST /v1/me: login proof unavailable")
+				return api.PostMe503JSONResponse{DataUnavailableJSONResponse: api.DataUnavailableJSONResponse{Error: api.ErrorCodeDataUnavailable}}, nil
+			}
+			if errors.Is(err, errInvalidLoginProof) {
+				return api.PostMe401JSONResponse{UnauthorizedJSONResponse: api.UnauthorizedJSONResponse{Error: api.ErrorCodeReauthRequired}}, nil
+			}
+			return nil, err
+		}
+		proof = &at
+	}
+	u, err := s.accounts.users.provision(ctx, id.Issuer, id.Sub, id.Sid, proof)
+	if errors.Is(err, errReauthRequired) {
+		return api.PostMe401JSONResponse{UnauthorizedJSONResponse: api.UnauthorizedJSONResponse{Error: api.ErrorCodeReauthRequired}}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -172,6 +391,11 @@ func identityOf(ctx context.Context) polarisIdentity {
 func writeUnauthorized(w http.ResponseWriter, challenge string) {
 	w.Header().Set("WWW-Authenticate", challenge)
 	writeJSON(w, http.StatusUnauthorized, api.Error{Error: api.ErrorCodeUnauthorized})
+}
+
+func writeAccountDeleted(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+	writeJSON(w, http.StatusUnauthorized, api.Error{Error: api.ErrorCodeAccountDeleted})
 }
 
 // bearer guards the routes the spec marks bearerAuth (the generated code flags them with
@@ -208,18 +432,35 @@ func bearer(users userStore, auth *polarisAuth) api.MiddlewareFunc {
 				writeUnauthorized(w, "Bearer")
 				return
 			}
-			u, found, err := users.byIdentity(r.Context(), id.Issuer, id.Sub)
+			state, err := users.accountState(r.Context(), id.Issuer, id.Sub, id.Sid)
 			if err != nil {
 				log.Printf("%s %s: %v", r.Method, r.URL.Path, err)
 				writeJSON(w, http.StatusInternalServerError, api.Error{Error: api.ErrorCodeInternal})
 				return
 			}
-			if !found && !(r.Method == http.MethodPost && r.URL.Path == "/v1/me") {
+			u, found := state.user, state.found
+			isProvision := r.Method == http.MethodPost && r.URL.Path == "/v1/me"
+			isDeleteMe := r.Method == http.MethodDelete && r.URL.Path == "/v1/me"
+			switch {
+			case state.deleted:
+				switch {
+				case state.found && state.sidApproved:
+					id.UserID = u.id
+				case isProvision:
+					found = false // the handler requires the fresh-login proof
+				case isDeleteMe && state.pendingMedia:
+					found = false // retry only the pending media removal
+				default:
+					writeAccountDeleted(w)
+					return
+				}
+			case !state.found && !isProvision:
 				writeUnauthorized(w, "Bearer")
 				return
-			}
-			if found {
-				id.UserID = u.id
+			default:
+				if state.found {
+					id.UserID = u.id
+				}
 			}
 			ctx := context.WithValue(r.Context(), identityKey{}, id)
 			if found {

@@ -28,7 +28,7 @@ func syncServer(t *testing.T) (http.Handler, *pgxpool.Pool, *cloud, *teams) {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
-	if _, err := db.Exec(context.Background(), "DROP TABLE IF EXISTS public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE; DROP SEQUENCE IF EXISTS sync_rev;"+usersSchema+teamsSchema+syncSchema+publicTracksSchema); err != nil {
+	if _, err := db.Exec(context.Background(), "DROP TABLE IF EXISTS polaris_webhook_events, pending_media_deletions, polaris_approved_sids, polaris_deletions, public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE; DROP SEQUENCE IF EXISTS sync_rev;"+usersSchema+teamsSchema+syncSchema+publicTracksSchema); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
@@ -233,7 +233,7 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 	w := do(h, "POST", "/v1/sync/photos", a, string(testJPEG(t, 400, 300)))
 	var p api.Photo
 	json.Unmarshal(w.Body.Bytes(), &p)
-	push(t, h, a, `{"tracks":[`+newTrack+`],"groups":[{"id":"`+groupID+`","name":"g"}],"waypoints":[{"id":"`+wptID+`","time":1,"lat":34,"lon":108,"photo":"`+p.Photo+`"}]}`)
+	push(t, h, a, `{"tracks":[`+strings.Replace(newTrack, `"planned":false`, `"planned":false,"public":true`, 1)+`],"groups":[{"id":"`+groupID+`","name":"g"}],"waypoints":[{"id":"`+wptID+`","time":1,"lat":34,"lon":108,"photo":"`+p.Photo+`"}]}`)
 	team := teamOf(t, do(h, "POST", "/v1/teams", a, `{}`))
 	do(h, "POST", "/v1/teams/join", b, `{"code":"`+team.Code+`"}`)
 	do(h, "POST", path(team, "/positions"), a, `{"positions":[{"time":100,"lat":34,"lon":108}]}`)
@@ -260,7 +260,7 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 			{"PUT", "/v1/me/nickname", `{"nickname":"旧设备"}`},
 			{"DELETE", "/v1/me", ""},
 		} {
-			if w := do(h, c.method, c.path, tok, c.body); w.Code != 401 || !strings.Contains(w.Body.String(), `"unauthorized"`) {
+			if w := do(h, c.method, c.path, tok, c.body); w.Code != 401 || !strings.Contains(w.Body.String(), `"account_deleted"`) {
 				t.Errorf("deleted token %s %s: %d %s", c.method, c.path, w.Code, w.Body)
 			}
 		}
@@ -271,6 +271,7 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 		"SELECT count(*) FROM sync_tracks WHERE user_id = 1",
 		"SELECT count(*) FROM sync_waypoints WHERE user_id = 1",
 		"SELECT count(*) FROM sync_groups WHERE user_id = 1",
+		"SELECT count(*) FROM public_tracks WHERE user_id = 1",
 		"SELECT count(*) FROM sync_photos WHERE user_id = 1",
 		"SELECT count(*) FROM team_members WHERE user_id = 1",
 		"SELECT count(*) FROM team_positions WHERE user_id = 1",

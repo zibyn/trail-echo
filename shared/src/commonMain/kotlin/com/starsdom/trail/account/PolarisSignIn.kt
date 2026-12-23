@@ -26,9 +26,16 @@ sealed interface SignInState {
 class PolarisSignIn(
   private val polaris: Polaris,
   private val session: AccountSession,
-  /** POST /v1/me with a live Polaris access token, opening or fetching the Trail Echo account. */
-  private val provision: suspend (token: String) -> MeDto,
+  /**
+   * POST /v1/me with a live Polaris access token and, when available, the current Polaris ID token
+   * as the login proof (deleted accounts require a fresh auth_time). The ID token is only sent to
+   * provisioning, never used as a bearer token or logged.
+   */
+  private val provision: suspend (token: String, idToken: String?) -> MeDto,
 ) {
+  constructor(polaris: Polaris, session: AccountSession, provision: suspend (token: String) -> MeDto) :
+    this(polaris, session, { token, _ -> provision(token) })
+
   private var attempt = 0L
   private var challenge: AuthSession? = null
   private var loginPhone: String? = null
@@ -162,14 +169,30 @@ class PolarisSignIn(
       return SignInState.ProvisionFailed(offlineOf(e))
     }
     if (attempt != mine) stale()
+    val idToken = try {
+      polaris.tokens()?.idToken
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      null
+    }
     val me = try {
-      provision(token)
+      provision(token, idToken)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       if (attempt != mine) stale()
-      pendingProvision = true
-      return SignInState.ProvisionFailed(offlineOf(e))
+      val failure = offlineOf(e)
+      if (failure.code == "reauth_required" || failure.code == "account_deleted") {
+        // Repeating the same session cannot succeed: require a fresh interactive login instead of retrying forever.
+        challenge = null
+        loginPhone = null
+        pendingProvision = false
+        runCatching { polaris.signOut() }
+      } else {
+        pendingProvision = true
+      }
+      return SignInState.ProvisionFailed(failure)
     }
     if (attempt != mine) stale()
     val phone = loginPhone.orEmpty()
