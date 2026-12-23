@@ -1,7 +1,10 @@
 package com.starsdom.trail.team
 
+import com.starsdom.trail.OfflineError
 import com.starsdom.trail.Prefs
 import com.starsdom.trail.account.Account
+import com.starsdom.trail.account.AccountEvent
+import com.starsdom.trail.account.SignOutReason
 import com.starsdom.trail.errorCode
 import com.starsdom.trail.track.ParsedTrack
 import com.starsdom.trail.track.TrackPoint
@@ -16,6 +19,9 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -68,11 +74,15 @@ class TeamSessionTest {
   private lateinit var server: MemoryTeamTransport
 
   /** The server, and the session of [user] on it (logged in), on the test's clock; [scope] to kill it with. */
-  private fun TestScope.session(user: Long = 1, scope: CoroutineScope = backgroundScope): TeamSession {
+  private fun TestScope.session(
+    user: Long = 1,
+    scope: CoroutineScope = backgroundScope,
+    events: Flow<AccountEvent> = emptyFlow(),
+  ): TeamSession {
     if (!::server.isInitialized) server = MemoryTeamTransport { testScheduler.currentTime }
     account = server.account(user)
     val io = StandardTestDispatcher(testScheduler)
-    return TeamSession(server, prefs, dir.toString(), tracks, effects, { account }, { 80 }, scope, io) { testScheduler.currentTime }
+    return TeamSession(server, prefs, dir.toString(), tracks, effects, { account }, { 80 }, scope, io, { testScheduler.currentTime }, events)
   }
 
   /** A scope of its own, to kill a session as the system kills the process. */
@@ -127,6 +137,257 @@ class TeamSessionTest {
     advanceTimeBy(5_001)
     assertEquals(cursor, server.afters.last())
     assertEquals(listOf("出发", "到垭口了"), s.state.value.team!!.messages.map { it.text })
+  }
+
+  // A refused token or one failed refresh is not leaving the team: the reconnect backs off and tries again.
+  @Test fun aSingle401DoesNotLeaveTheTeam() = runTest {
+    val s = inTeam()
+    val id = s.state.value.id
+    val token = server.liveTokens.last()
+    server.tokenAllowed = { it != token }
+    server.expireStreams(token)
+    advanceTimeBy(5_001)
+    runCurrent()
+    assertEquals(id, s.state.value.id)
+    assertTrue(s.state.value.active)
+    server.tokenAllowed = { true }
+    advanceTimeBy(10_001)
+    runCurrent()
+    assertEquals(Link.Live, s.state.value.link)
+    assertEquals(id, s.state.value.team!!.id)
+  }
+
+  // 06: at the access token's expiry the socket closes; the reconnect takes a refreshed token and the last
+  // cursor, so a teammate's message sent while offline comes once.
+  @Test fun reconnectsWithAFreshTokenAtExpiryFromTheCursor() = runTest {
+    val s = session()
+    var token = "u1-a"
+    account = Account(1, "test", 1) { token }
+    server.tokenAllowed = { it == token || it == "u2" }
+    s.join(null).getOrThrow()
+    s.locationAllowed(true)
+    runCurrent()
+    val t = joins(s, 2)
+    assertEquals("u1-a", server.liveTokens.last())
+    server.postMessage(server.account(2), t.id, messageJson("text", text = "断线前"))
+    runCurrent()
+    val cursor = s.state.value.team!!.cursor
+    assertTrue(cursor > 0)
+    server.expireStreams("u1-a")
+    server.postMessage(server.account(2), t.id, messageJson("text", text = "断线后"))
+    runCurrent()
+    token = "u1-b"
+    advanceTimeBy(5_001)
+    runCurrent()
+    assertEquals("u1-b", server.liveTokens.last())
+    assertEquals(cursor, server.afters.last())
+    assertEquals(1, s.state.value.team!!.messages.count { it.text == "断线前" })
+    assertEquals(1, s.state.value.team!!.messages.count { it.text == "断线后" })
+    assertEquals(Link.Live, s.state.value.link)
+  }
+
+  // 06: AccountSession's confirmed invalidation stops sharing, reconnect and sends, and clears what was the old account's.
+  @Test fun accountInvalidationStopsSharingReconnectAndClearsOldData() = runTest {
+    val events = MutableSharedFlow<AccountEvent>(extraBufferCapacity = 8)
+    val s = session(events = events)
+    val old = Account(1, "test", 1) { "u1" }
+    account = old
+    val t = s.join(null).getOrThrow()
+    s.locationAllowed(true)
+    runCurrent()
+    s.setDraft("旧草稿")
+    server.online = false
+    s.network(false)
+    s.send("旧消息")
+    assertTrue(s.sendPhoto { byteArrayOf(1, 2) })
+    s.fix(pos(0))
+    runCurrent()
+    val connects = server.connects.size
+    account = null
+    events.tryEmit(AccountEvent.SignedOut(old, SignOutReason.Expired))
+    runCurrent()
+    assertEquals(TeamState(), s.state.value)
+    assertEquals(0L, prefs.getLong(PREF_TEAM, 0L))
+    assertNull(prefs.getString(PREF_TEAM_DRAFT, null))
+    assertTrue(SystemFileSystem.list(dir).none { it.name.endsWith(".jpg") })
+    assertEquals("over ${t.id}", effects.said.last())
+    server.online = true
+    s.network(true)
+    advanceTimeBy(200_000)
+    runCurrent()
+    assertEquals(connects, server.connects.size)
+    assertTrue(server.messages(t.id).isEmpty())
+    assertTrue(server.positions(t.id, 1).isEmpty())
+    assertTrue(s.state.value.outbox.isEmpty())
+  }
+
+  // 06: account invalidation also stops polling without a socket.
+  @Test fun accountInvalidationStopsPolling() = runTest {
+    val events = MutableSharedFlow<AccountEvent>(extraBufferCapacity = 8)
+    val s = session(events = events)
+    val old = Account(1, "test", 1) { "u1" }
+    account = old
+    s.join(null).getOrThrow()
+    s.locationAllowed(true)
+    s.end().getOrThrow()
+    s.pageOpen(true)
+    runCurrent()
+    val calls = server.teamCalls
+    assertTrue(calls > 0)
+    account = null
+    events.tryEmit(AccountEvent.SignedOut(old, SignOutReason.Expired))
+    runCurrent()
+    assertEquals(0L, s.state.value.id)
+    assertEquals(Link.None, s.state.value.link)
+    advanceTimeBy(60_000)
+    runCurrent()
+    assertEquals(calls, server.teamCalls)
+  }
+
+  // 06: 换人 clears the old account's queue, photos, member state and read/track/notification state; nothing
+  // old is sent under the new account and the new account starts clean.
+  @Test fun switchingAccountDropsTheOldAccountState() = runTest {
+    val events = MutableSharedFlow<AccountEvent>(extraBufferCapacity = 8)
+    val s = session(events = events)
+    val a = Account(1, "test", 1) { "u1" }
+    account = a
+    val t = s.join(null).getOrThrow()
+    s.locationAllowed(true)
+    joins(s, 2)
+    runCurrent()
+    s.setDraft("旧草稿")
+    s.chatShown(true)
+    server.postMessage(server.account(2), t.id, messageJson("text", text = "来信"))
+    runCurrent()
+    assertTrue(s.state.value.readSeq > 0)
+    server.online = false
+    s.network(false)
+    s.send("旧消息")
+    assertTrue(s.sendPhoto { byteArrayOf(1) })
+    s.fix(pos(0))
+    runCurrent()
+    val b = Account(2, "test", 2) { "u2" }
+    account = b
+    events.tryEmit(AccountEvent.SignedIn(b))
+    runCurrent()
+    assertEquals(TeamState(), s.state.value)
+    assertEquals(0L, prefs.getLong(PREF_TEAM, 0L))
+    assertEquals(0L, prefs.getLong(PREF_TEAM_READ, 0L))
+    assertNull(prefs.getString(PREF_TEAM_DRAFT, null))
+    assertTrue(SystemFileSystem.list(dir).none { it.name.endsWith(".jpg") })
+    server.online = true
+    s.network(true)
+    advanceTimeBy(200_000)
+    runCurrent()
+    assertTrue(server.messages(t.id).none { it.text == "旧消息" })
+    assertTrue(server.positions(t.id, 2).isEmpty())
+    val own = s.join(null).getOrThrow()
+    assertEquals(2L, own.me)
+    assertEquals(emptyList<TeamMessage>(), s.state.value.team!!.messages)
+  }
+
+  // A failed token refresh is retried with backoff too, not treated as leaving the team.
+  @Test fun aFailedRefreshDoesNotLeaveTheTeam() = runTest {
+    val s = inTeam()
+    val id = s.state.value.id
+    var refreshFails = false
+    val acct = Account(1, "test", 1) { if (refreshFails) throw OfflineError("server_error") else "u1" }
+    account = acct
+    server.expireStreams()
+    refreshFails = true
+    advanceTimeBy(5_001)
+    runCurrent()
+    assertEquals(id, s.state.value.id)
+    assertTrue(s.state.value.active)
+    refreshFails = false
+    advanceTimeBy(10_001)
+    runCurrent()
+    assertEquals(Link.Live, s.state.value.link)
+    assertEquals(id, s.state.value.team!!.id)
+  }
+
+  // Sustained refusals keep the exponential backoff instead of spinning, and still do not leave the team.
+  @Test fun sustainedRefusalsBackOffWithoutLeaving() = runTest {
+    val s = inTeam()
+    val id = s.state.value.id
+    server.tokenAllowed = { false }
+    server.drop()
+    advanceTimeBy(200_000)
+    runCurrent()
+    assertEquals(listOf(0L, 5_000, 15_000, 35_000, 75_000, 135_000, 195_000), server.connects)
+    assertEquals(id, s.state.value.id)
+    assertTrue(s.state.value.active)
+  }
+
+  // 06: SignedIn from 04 alone joins and shares nothing; an unfinished login (no account) does nothing,
+  // and after joining, no location or socket starts until location is allowed.
+  @Test fun loginDoesNotJoinOrShareBeforeAccountAndLocationAreReady() = runTest {
+    val events = MutableSharedFlow<AccountEvent>(extraBufferCapacity = 8)
+    val s = session(events = events)
+    val old = account!!
+    account = null
+    events.tryEmit(AccountEvent.SignedOut(old, SignOutReason.Expired))
+    runCurrent()
+    assertEquals("unauthorized", s.join(null).exceptionOrNull()?.errorCode)
+    assertEquals(0L, s.state.value.id)
+    val b = Account(2, "test", 2) { "u2" }
+    account = b
+    events.tryEmit(AccountEvent.SignedIn(b))
+    runCurrent()
+    assertEquals(0L, s.state.value.id)
+    assertFalse(s.state.value.active)
+    val t = s.join(null).getOrThrow()
+    runCurrent()
+    assertNull(s.state.value.location)
+    assertFalse(s.state.value.active)
+    assertEquals(Link.None, s.state.value.link)
+    assertEquals(0, server.connects.size)
+    s.fix(pos(0))
+    runCurrent()
+    assertEquals(emptyList<TeamPosition>(), server.positions(t.id, 2))
+    s.locationAllowed(true)
+    runCurrent()
+    assertEquals(Link.Live, s.state.value.link)
+    assertTrue(s.state.value.active)
+  }
+
+  // 06: killed with queued work, then reopened as another account: none of the old account's team, queue,
+  // photos, draft, read or notification state is handed over.
+  @Test fun anotherAccountAfterRestartDoesNotInheritOldTeamState() = runTest {
+    val p = process()
+    val first = session(scope = p)
+    val t = first.join(null).getOrThrow()
+    first.locationAllowed(true)
+    joins(first, 3)
+    runCurrent()
+    first.chatShown(true)
+    first.setDraft("旧草稿")
+    server.postMessage(server.account(3), t.id, messageJson("text", text = "来信"))
+    runCurrent()
+    assertTrue(first.state.value.readSeq > 0)
+    server.online = false
+    first.network(false)
+    first.send("旧消息")
+    assertTrue(first.sendPhoto { byteArrayOf(1) })
+    first.fix(pos(0))
+    runCurrent()
+    assertTrue(SystemFileSystem.list(dir).any { it.name.endsWith(".jpg") })
+    p.cancel()
+    val s = session(user = 2)
+    runCurrent()
+    assertEquals(0L, s.state.value.id)
+    assertNull(s.state.value.team)
+    assertEquals(emptyList<Outgoing>(), s.state.value.outbox)
+    assertTrue(SystemFileSystem.list(dir).none { it.name.endsWith(".jpg") })
+    assertEquals(0L, prefs.getLong(PREF_TEAM, 0L))
+    assertEquals(0L, prefs.getLong(PREF_TEAM_READ, 0L))
+    assertNull(prefs.getString(PREF_TEAM_DRAFT, null))
+    server.online = true
+    s.network(true)
+    advanceTimeBy(10_000)
+    runCurrent()
+    assertTrue(server.messages(t.id).none { it.text == "旧消息" })
+    assertTrue(server.positions(t.id, 2).isEmpty())
   }
 
   // Joined another team: the old one's changes don't reach this one.
@@ -262,14 +523,20 @@ class TeamSessionTest {
     assertEquals(0L, loggedOut.state.value.id)
   }
 
-  // The account is gone server-side (注销账号): the old phone is out of the team too.
+  // The account is gone server-side (注销账号): one refused restore isn't leaving, the confirmed SignedOut is.
   @Test fun restoresOutOfADeletedAccount() = runTest {
     val p = process()
     session(scope = p).join(null).getOrThrow()
     runCurrent()
     p.cancel()
-    val s = session()
-    account = Account(id = 1, environment = "test", generation = 2) { "deleted" }
+    val events = MutableSharedFlow<AccountEvent>(extraBufferCapacity = 8)
+    val s = session(events = events)
+    val old = account!!
+    server.tokenAllowed = { false }
+    runCurrent()
+    assertEquals(1L, s.state.value.id)
+    account = null
+    events.tryEmit(AccountEvent.SignedOut(old, SignOutReason.Expired))
     runCurrent()
     assertEquals(0L, s.state.value.id)
     assertNull(s.state.value.team)
@@ -465,6 +732,38 @@ class TeamSessionTest {
     runCurrent()
     assertEquals(listOf("d"), s.state.value.unread.map { it.text })
     assertEquals(s.state.value.readSeq, prefs.getLong(PREF_TEAM_READ, 0L))
+  }
+
+  // 06: a network switch or reconnect while a message is in flight doesn't post it a second time; a double resend doesn't either.
+  @Test fun networkSwitchAndDoubleResendDoNotSubmitAMessageTwice() = runTest {
+    val s = inTeam()
+    server.answerDelay = 10_000
+    s.send("到了")
+    runCurrent()
+    val calls = server.messageCalls
+    s.network(false)
+    s.network(true)
+    server.drop()
+    advanceTimeBy(5_001)
+    runCurrent()
+    assertEquals(calls, server.messageCalls)
+    advanceTimeBy(10_000)
+    runCurrent()
+    assertEquals(emptyList<Outgoing>(), s.state.value.outbox)
+    assertEquals(1, server.messages(s.state.value.id).count { it.text == "到了" })
+
+    server.answerDelay = 0
+    server.loseNextMessage = true
+    s.send("再发")
+    runCurrent()
+    val id = s.state.value.outbox.single().id
+    assertEquals(SendState.Failed, s.state.value.outbox.single().state)
+    val before = server.messageCalls
+    s.resend(id)
+    s.resend(id)
+    runCurrent()
+    assertEquals(before + 1, server.messageCalls)
+    assertEquals(1, server.messages(s.state.value.id).count { it.text == "再发" })
   }
 
   // —— 队伍轨迹 (#216) ——
