@@ -235,25 +235,30 @@ class RecordingService : Service(), LocationListener {
       }
       ACTION_SHARE -> session.setSharing(intent.getBooleanExtra(EXTRA_SHARING, true))
       ACTION_RECORD -> if (trackId == 0L) {
-        val resumed = intent.getLongExtra(EXTRA_TRACK, 0L)
-        if (resumed != 0L) {
-          trackId = resumed
-          segment = db.lastSegment(resumed) + 1
-          _track.value = db.segments(resumed)
-        } else {
-          trackId = db.startTrack(System.currentTimeMillis())
-          _track.value = emptyList()
+        val requested = intent.getLongExtra(EXTRA_TRACK, 0L)
+        val open = db.openTrack()
+        // An unfinished track is continued, whichever entry asked: a stale or ended id starts nothing.
+        val id = when {
+          requested != 0L -> requested.takeIf(db::isOpen)
+          open != null -> open
+          else -> db.startTrack(System.currentTimeMillis())
         }
-        shownSegment = -1
-        last = null
-        offTrackM = prefs.getInt(PREF_OFF_TRACK, OFF_TRACK_M)
-        _since.value = System.currentTimeMillis()
-        _activeTrack.value = trackId
-        if (teamId != 0L) markTripRecorded(this, teamId)
-        updateGps()
-        updateNotification()
-        handler.post(weatherTick)
-        handler.post(clockTick)
+        if (id == null) idleOrUpdate() else {
+          val continuing = requested != 0L || open != null
+          trackId = id
+          segment = if (continuing) db.lastSegment(id) + 1 else 0
+          _track.value = if (continuing) db.segments(id) else emptyList()
+          shownSegment = -1
+          last = null
+          offTrackM = prefs.getInt(PREF_OFF_TRACK, OFF_TRACK_M)
+          _since.value = System.currentTimeMillis()
+          _activeTrack.value = trackId
+          if (teamId != 0L) markTripRecorded(this, teamId)
+          updateGps()
+          updateNotification()
+          handler.post(weatherTick)
+          handler.post(clockTick)
+        }
       }
       // Started for the team ([teamSession]): it carries on while the session says so.
       else -> idleOrUpdate()

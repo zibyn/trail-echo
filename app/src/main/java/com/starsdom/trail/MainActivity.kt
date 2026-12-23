@@ -334,6 +334,8 @@ import com.starsdom.trail.ui.MarkKey
 import com.starsdom.trail.ui.PREF_LEFT_HANDED
 import com.starsdom.trail.ui.Page
 import com.starsdom.trail.ui.PauseBar
+import com.starsdom.trail.ui.RecordActions
+import com.starsdom.trail.ui.RecordState
 import com.starsdom.trail.ui.SettingsScreen
 import com.starsdom.trail.ui.SourcesScreen
 import com.starsdom.trail.ui.Space
@@ -510,6 +512,25 @@ class MainActivity : ComponentActivity() {
   private var importing by mutableStateOf(false)
   /** Unfinished track left by a killed recording, its line on the map until 继续 / 结束 (§8.3 第 18 条). */
   private var unfinishedTrack by mutableStateOf<Long?>(null)
+  /** 02: where an unfinished track's recovery stands, shared by the 主键 and the 提示条. */
+  private sealed interface Recovery {
+    data object Checking : Recovery
+    data object Idle : Recovery
+    data class Pending(val id: Long) : Recovery
+    data class Deciding(val id: Long, val resume: Boolean) : Recovery
+  }
+  private var recovery by mutableStateOf<Recovery>(Recovery.Checking)
+  /** The sticky 中断提示条 this activity put up, so it can be taken down once the service confirms. */
+  private var recoveryHint: Hint? = null
+  private val recordActions by lazy {
+    RecordActions(
+      startNew = { record(null) },
+      pause = { recordingAction("pause"); buzz() },
+      resumePaused = { recordingAction("resume"); buzz() },
+      continueTrack = ::continueRecovery,
+      endTrack = ::endRecovery,
+    )
+  }
   /** ▶ waits for the system location switch, turned on in its settings (§8.3 第 2 条). */
   private var startAfterSwitch = false
   /** ▶ waits for the location permission it asked for, rather than a team or the 出发前检查. */
@@ -638,8 +659,21 @@ class MainActivity : ComponentActivity() {
     fixAsked = false
     if (startAfterGrant) {
       // §8.3 第 2 条: granted, on to the switch and the start; refused (or only approximate), it stays, 去开启 at hand.
-      if (granted[Manifest.permission.ACCESS_FINE_LOCATION] == true) record(resumeAfterGrant)
-      else hint = locationDeniedHint()
+      val resume = resumeAfterGrant
+      val fine = granted[Manifest.permission.ACCESS_FINE_LOCATION] == true
+      if (resume != null) {
+        val deciding = recovery as? Recovery.Deciding
+        if (deciding != null && deciding.resume && deciding.id == resume) {
+          if (fine) requestStart(resume)
+          else {
+            recovery = Recovery.Pending(resume)
+            hint = locationDeniedHint()
+            offerRecoveryHint(resume)
+          }
+        }
+      } else if (recovery is Recovery.Idle) {
+        if (fine) requestStart(null) else hint = locationDeniedHint()
+      }
     }
     startAfterGrant = false
     teamAsked = false
@@ -690,7 +724,6 @@ class MainActivity : ComponentActivity() {
       assets.open("data/$f").use { input -> File(dir, "$f.tmp").outputStream().use { input.copyTo(it) } }
       File(dir, "$f.tmp").renameTo(out)
     }
-    if (RecordingService.activeTrack.value == null) lifecycleScope.launch { library.openTrack()?.let(::offerRecovery) }
     // 强制升级 (#118): asked once a launch; offline, nothing is asked and nothing is locked.
     // A thread, not lifecycleScope: a rotation before the answer would cancel it, and only the first onCreate asks.
     if (savedInstanceState == null) thread { runCatching { if (runBlocking { net.outdated(BuildConfig.VERSION_CODE.toLong()) }) ClientOutdated.prompt.value = true } }
@@ -733,6 +766,19 @@ class MainActivity : ComponentActivity() {
       leftForSwitch = startAfterSwitch
       startAfterGrant = it.getBoolean("startAfterGrant")
       resumeAfterGrant = it.getLong("resumeAfterGrant").takeIf { id -> id != 0L }
+      // 02: an interrupted recording waits for the same permission/location answer or 继续/结束 after a rotation.
+      val resume = resumeAfterGrant
+      when {
+        resume != null && (startAfterGrant || startAfterSwitch) -> {
+          recovery = Recovery.Deciding(resume, resume = true)
+          unfinishedTrack = resume
+        }
+        startAfterGrant || startAfterSwitch -> recovery = Recovery.Idle
+        else -> it.getLong("unfinishedTrack", 0L).takeIf { id -> id != 0L }?.let {
+          recovery = Recovery.Pending(it)
+          unfinishedTrack = it
+        }
+      }
       // 周边路网's tracks aren't kept: its drawer can't come back.
       it.getBundle("drawers")?.let { saved -> drawers = decodeFromSavedState(Drawers.serializer(), saved).close(Drawer.Nearby) }
       // Kept so a photo picked after the activity was recreated still lands on its 标注.
@@ -744,6 +790,23 @@ class MainActivity : ComponentActivity() {
       searchQuery = it.getString("searchQuery").orEmpty()
     } ?: openedFile(intent)
     openedChat(intent)
+    // 02: on cold start, look for an interrupted recording before the 主键 may make a new one; a stale answer is ignored.
+    when {
+      RecordingService.activeTrack.value != null -> {
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+      }
+      recovery is Recovery.Checking -> lifecycleScope.launch {
+        val open = library.openTrack()
+        if (recovery is Recovery.Checking) {
+          if (RecordingService.activeTrack.value != null) {
+            recovery = Recovery.Idle
+            unfinishedTrack = null
+          } else if (open == null) recovery = Recovery.Idle else offerRecovery(open)
+        }
+      }
+      recovery is Recovery.Pending -> offerRecoveryHint((recovery as Recovery.Pending).id)
+    }
     // 首次打开 (§8.1): one 介绍 asking for location, until answered either way; nothing to ask if it's given already.
     if (!prefs.getBoolean(PREF_INTRO_ANSWERED, false)) {
       if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) answerIntro()
@@ -1165,17 +1228,42 @@ class MainActivity : ComponentActivity() {
         fitTrack(listOf(Position(longitude = w.lon, latitude = w.lat)), window.second / 2, maxOf(state.cameraPosition.zoom, 14.0))
       }
       val paused by RecordingService.paused.collectAsState()
+      val recordState = recording?.let { if (paused) RecordState.Paused(it) else RecordState.Recording(it) } ?: when (val r = recovery) {
+        Recovery.Checking -> RecordState.Checking
+        Recovery.Idle -> RecordState.Idle
+        is Recovery.Pending -> RecordState.Recovery(r.id)
+        is Recovery.Deciding -> RecordState.Deciding
+      }
       // ponytail: recomputes the whole track's stats on each point (5 s at most); keep running stats in the service if long tracks lag.
       val recorded = remember(recording, recordingLine) { recording?.let { trackStats(recordingLine) to recordingLine.lastOrNull()?.lastOrNull()?.timeMs } }
       // 用时 runs on between points (and without a fix), refreshed with them and [now]; paused, it stands still.
       val live = recorded?.let { (stats, last) ->
         if (paused || last == null) stats else stats.copy(durationMs = stats.durationMs + (System.currentTimeMillis() - last).coerceAtLeast(0))
       }
-      // §3.3: recording starts with the map following me.
+      // §3.3: recording starts with the map following me. 02: recovery is confirmed only once the service says so.
       LaunchedEffect(recording) {
-        if (recording != null && follow == Follow.Off) locatePending = true
-        // The 参考轨迹抽屉 and 在轨迹上选 are for before setting off.
-        if (recording != null) { drawers = drawers.close(Drawer.Reference); endStartPick() }
+        if (recording != null) {
+          when (val d = recovery) {
+            is Recovery.Deciding -> if (d.resume && d.id == recording) {
+              recovery = Recovery.Idle
+              unfinishedTrack = null
+              dismissRecoveryHint()
+            }
+            is Recovery.Pending -> if (d.id == recording) {
+              recovery = Recovery.Idle
+              unfinishedTrack = null
+              dismissRecoveryHint()
+            }
+            Recovery.Checking -> {
+              recovery = Recovery.Idle
+              unfinishedTrack = null
+            }
+            Recovery.Idle -> {}
+          }
+          if (follow == Follow.Off) locatePending = true
+          // The 参考轨迹抽屉 and 在轨迹上选 are for before setting off.
+          drawers = drawers.close(Drawer.Reference); endStartPick()
+        }
       }
       // Re-read every 30 s ([now]), so a fix going stale shows as none.
       val fix = remember(now, me.lastLocation) { me.freshFix() }
@@ -1479,11 +1567,11 @@ class MainActivity : ComponentActivity() {
                     else BottomBar(
                       unread = teamUnread,
                       update = update != null,
-                      recording = active && !paused,
+                      record = recordState,
                       onTracks = { drawers = drawers.open(Drawer.Tracks(listOf(TrackLayer.List))) },
                       onTeam = ::openTeam,
-                      // Paused, it's ▶ again and goes on, as 继续 does.
-                      onStart = { if (!active) record(null) else { recordingAction(if (paused) "resume" else "pause"); buzz() } },
+                      // 02: 待恢复 is 继续, same as the 提示条; Checking and Deciding do nothing.
+                      onRecord = { recordActions.primary(recordState) },
                       onOffline = { pages.open(Page.Offline) },
                       onSettings = { pages.open(Page.Settings) },
                     )
@@ -2285,8 +2373,28 @@ class MainActivity : ComponentActivity() {
       startAfterSwitch = false
       leftForSwitch = false
       readLocationOn()
-      if (locationOn) record(resumeAfterGrant)
-      else hint = Hint(getString(R.string.status_location_off), listOf(getString(R.string.action_open_location) to { record(resumeAfterGrant) }))
+      val resume = resumeAfterGrant
+      if (locationOn) {
+        when {
+          resume != null -> when (val d = recovery) {
+            is Recovery.Deciding -> if (d.resume && d.id == resume) requestStart(resume)
+            is Recovery.Pending -> if (d.id == resume) continueRecovery(resume)
+            else -> {}
+          }
+          recovery is Recovery.Idle -> requestStart(null)
+        }
+      } else {
+        when (val d = recovery) {
+          is Recovery.Deciding -> if (resume != null && d.resume && d.id == resume) {
+            recovery = Recovery.Pending(resume)
+            offerRecoveryHint(resume)
+          }
+          else -> {}
+        }
+        hint = Hint(getString(R.string.status_location_off), listOf(getString(R.string.action_open_location) to {
+          if (resume != null) recordActions.continueRecovery(resume) else recordActions.primary(RecordState.Idle)
+        }))
+      }
     }
     // Put right meanwhile (battery optimisation off in its settings…): its reminder goes, the next comes, numbered anew.
     if (reminderHints.isNotEmpty()) {
@@ -2888,6 +2996,7 @@ class MainActivity : ComponentActivity() {
     outState.putBoolean("startAfterSwitch", startAfterSwitch)
     outState.putBoolean("startAfterGrant", startAfterGrant)
     outState.putLong("resumeAfterGrant", resumeAfterGrant ?: 0L)
+    outState.putLong("unfinishedTrack", unfinishedTrack ?: 0L)
     outState.putBundle("drawers", encodeToSavedState(Drawers.serializer(), drawers))
     outState.putString("editName", editName)
     outState.putString("editDescription", editDescription)
@@ -2897,12 +3006,18 @@ class MainActivity : ComponentActivity() {
     outState.putString("searchQuery", searchQuery)
   }
 
-  /**
-   * Starts recording, or continues unfinished track [resume] in a new segment. The 出发前检查's first two stop it
-   * (§8.3 第 2 条, #142): without precise location the system asks, with location off its settings open (no GMS to ask
-   * in place); done there, it starts by itself.
-   */
+  /** 02: a new recording only from Idle; an unfinished track is continued by [continueRecovery]. */
   private fun record(resume: Long?) {
+    if (resume != null || recovery !is Recovery.Idle || RecordingService.activeTrack.value != null) return
+    requestStart(null)
+  }
+
+  /**
+   * The 出发前检查's first two stop a start (§8.3 第 2 条, #142): without precise location the system asks, with
+   * location off its settings open (no GMS to ask in place); done there, it starts by itself. [resume] (02) is kept
+   * through both until the service confirms it.
+   */
+  private fun requestStart(resume: Long?) {
     resumeAfterGrant = resume
     if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
       startAfterGrant = true
@@ -2917,32 +3032,80 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun startRecording(resume: Long?) {
-    startForegroundService(Intent(this, RecordingService::class.java).setAction(RecordingService.ACTION_RECORD).apply { if (resume != null) putExtra(RecordingService.EXTRA_TRACK, resume) })
+    try {
+      startForegroundService(Intent(this, RecordingService::class.java).setAction(RecordingService.ACTION_RECORD).apply { if (resume != null) putExtra(RecordingService.EXTRA_TRACK, resume) })
+    } catch (e: Exception) {
+      // 02: a failed start keeps the unfinished track and its choice.
+      if (resume != null) {
+        val d = recovery
+        if (d is Recovery.Deciding && d.resume && d.id == resume) {
+          recovery = Recovery.Pending(resume)
+          offerRecoveryHint(resume)
+        }
+      }
+      return
+    }
     if (resume == null) {
       buzz()
       // C3-01: the ▶ turning into ⏸ says it; in a team, that they can see me (C3-02), before the 出发前检查's reminders.
       if (teamSession.state.value.team?.ended == false) hint = Hint(getString(R.string.hint_team_sees_you))
       remind()
     } else {
-      unfinishedTrack = null
       // §8.3 第 18 条: going on after it was cut off, the battery is brought up whatever was skipped.
       if (!getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) showReminders(listOf(Check.Battery))
     }
   }
 
-  /** §8.3 第 18 条: a recording cut off ([id]), its line on the map and a 提示条 waiting: 继续, or 结束 and keep it. */
-  private fun offerRecovery(id: Long) {
-    unfinishedTrack = id
-    hint = Hint(getString(R.string.hint_interrupted), listOf(getString(R.string.resume) to { record(id) }, getString(R.string.end) to { finishUnfinished(id) }), sticky = true)
+  /** 02: 继续 from the 主键 or the 提示条; only a Pending decision is accepted. */
+  private fun continueRecovery(id: Long) {
+    val current = recovery
+    if (current !is Recovery.Pending || current.id != id) return
+    recovery = Recovery.Deciding(id, resume = true)
+    dismissRecoveryHint()
+    requestStart(id)
   }
 
-  /** 结束 on a recording cut off: kept, ended at its last point and named, at once (no confirming: 删除 and 撤销 are there). */
-  private fun finishUnfinished(id: Long) {
-    unfinishedTrack = null
+  /** 02: 结束 on an unfinished track; only a Pending decision is accepted. */
+  private fun endRecovery(id: Long) {
+    val current = recovery
+    if (current !is Recovery.Pending || current.id != id) return
+    recovery = Recovery.Deciding(id, resume = false)
+    dismissRecoveryHint()
     lifecycleScope.launch {
       val savedM = library.finishRecording(id, ::recordingNameFrom)
-      hint = Hint(savedM?.let { getString(R.string.hint_saved, distanceText(it)) } ?: getString(R.string.hint_not_saved_no_fix))
+      if (recovery == Recovery.Deciding(id, resume = false)) {
+        recovery = Recovery.Idle
+        unfinishedTrack = null
+        hint = Hint(savedM?.let { getString(R.string.hint_saved, distanceText(it)) } ?: getString(R.string.hint_not_saved_no_fix))
+      }
     }
+  }
+
+  /** §8.3 第 18 条: a recording cut off ([id]), its line on the map and a 提示条 waiting: 继续, or 结束 and keep it. */
+  private fun offerRecovery(id: Long) {
+    recovery = Recovery.Pending(id)
+    unfinishedTrack = id
+    offerRecoveryHint(id)
+  }
+
+  /** The sticky 中断提示条; both entries call the same decisions (02). */
+  private fun offerRecoveryHint(id: Long) {
+    dismissRecoveryHint()
+    val h = Hint(
+      getString(R.string.hint_interrupted),
+      listOf(
+        getString(R.string.resume) to { recordActions.continueRecovery(id) },
+        getString(R.string.end) to { recordActions.endRecovery(id) },
+      ),
+      sticky = true,
+    )
+    recoveryHint = h
+    hint = h
+  }
+
+  private fun dismissRecoveryHint() {
+    recoveryHint?.let { old -> hints = hints.filter { it !== old } }
+    recoveryHint = null
   }
 
   /** The phone as the 出发前检查 reads it (§8.3 第 1 条), now. */
