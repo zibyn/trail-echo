@@ -15,6 +15,31 @@ const legacyPhonesSchema = `CREATE TABLE IF NOT EXISTS polaris_legacy_phones (
 	archived_at timestamptz NOT NULL DEFAULT now()
 );`
 
+// identityTriggerSchema enforces a complete Polaris identity on new rows and on identity changes,
+// while still allowing ordinary column updates (e.g. recovery or fillNicknames) on existing isolated rows.
+const identityTriggerSchema = `
+CREATE OR REPLACE FUNCTION users_polaris_identity_required() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+	IF TG_OP = 'INSERT' THEN
+		IF NEW.polaris_issuer IS NULL OR NEW.polaris_sub IS NULL
+			OR btrim(NEW.polaris_issuer) = '' OR btrim(NEW.polaris_sub) = '' THEN
+			RAISE EXCEPTION 'users.polaris_issuer and polaris_sub are required' USING ERRCODE = '23514';
+		END IF;
+	ELSIF TG_OP = 'UPDATE' THEN
+		IF (NEW.polaris_issuer IS DISTINCT FROM OLD.polaris_issuer
+			OR NEW.polaris_sub IS DISTINCT FROM OLD.polaris_sub)
+			AND (NEW.polaris_issuer IS NULL OR NEW.polaris_sub IS NULL
+				OR btrim(NEW.polaris_issuer) = '' OR btrim(NEW.polaris_sub) = '') THEN
+			RAISE EXCEPTION 'users.polaris_issuer and polaris_sub are required' USING ERRCODE = '23514';
+		END IF;
+	END IF;
+	RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS users_polaris_identity_required ON users;
+CREATE TRIGGER users_polaris_identity_required BEFORE INSERT OR UPDATE ON users
+	FOR EACH ROW EXECUTE FUNCTION users_polaris_identity_required();`
+
 // finalizeReport records the explicit post-check cleanup. It never contains a plaintext phone number.
 type finalizeReport struct {
 	Command              string `json:"command"`
@@ -92,16 +117,19 @@ func runFinalize(ctx context.Context, db *dbPool, cfg config) (finalizeReport, i
 			rep.DroppedSessionsTable = true
 		}
 
-		var constraintExists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_constraint
-			WHERE conname = 'users_polaris_identity_required' AND conrelid = 'users'::regclass)`).Scan(&constraintExists); err != nil {
+		// Older finalize builds left a NOT VALID CHECK that also rejected ordinary updates on
+		// isolated rows, breaking the documented recovery; replace it with the trigger.
+		if _, err := tx.Exec(ctx, `ALTER TABLE users DROP CONSTRAINT IF EXISTS users_polaris_identity_required`); err != nil {
+			return fmt.Errorf("drop legacy identity constraint: %w", err)
+		}
+		var triggerExists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_trigger
+			WHERE tgname = 'users_polaris_identity_required' AND tgrelid = 'users'::regclass AND NOT tgisinternal)`).Scan(&triggerExists); err != nil {
 			return err
 		}
-		if !constraintExists {
-			if _, err := tx.Exec(ctx, `ALTER TABLE users ADD CONSTRAINT users_polaris_identity_required
-				CHECK (polaris_issuer IS NOT NULL AND polaris_sub IS NOT NULL
-					AND btrim(polaris_issuer) <> '' AND btrim(polaris_sub) <> '') NOT VALID`); err != nil {
-				return fmt.Errorf("tighten identity constraint: %w", err)
+		if !triggerExists {
+			if _, err := tx.Exec(ctx, identityTriggerSchema); err != nil {
+				return fmt.Errorf("tighten identity trigger: %w", err)
 			}
 			rep.ConstraintAdded = true
 		}
@@ -109,7 +137,7 @@ func runFinalize(ctx context.Context, db *dbPool, cfg config) (finalizeReport, i
 		return nil
 	})
 	if err != nil {
-		return finalizeReport{Command: "finalize", BackupConfirmed: true, CheckOK: true, LoginGate: "open"}, 2, err
+		return finalizeReport{Command: "finalize", BackupConfirmed: true, LoginGate: "closed"}, 2, err
 	}
 	return rep, 0, nil
 }

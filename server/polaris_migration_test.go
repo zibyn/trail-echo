@@ -1377,17 +1377,17 @@ func TestMigrationCLIFinalizeCleansUpAfterBackup(t *testing.T) {
 	if err := db.QueryRow(ctx, "SELECT status, reason FROM polaris_migration_items WHERE old_id = 8").Scan(&nick8, &reason); err != nil || nick8 != "isolated" || reason != "test_account" {
 		t.Fatalf("isolated record lost: %q %q %v", nick8, reason, err)
 	}
-	// The tightened constraint rejects new identity-less rows while keeping existing isolated rows.
+	// The tightened trigger rejects new identity-less rows while keeping existing isolated rows.
 	if _, err := db.Exec(ctx, "INSERT INTO users (nickname) VALUES ('无身份')"); err == nil {
 		t.Fatal("new account without Polaris identity accepted after finalize")
 	}
-	// Server startup schema remains safe after finalize: archive and constraint survive, no sessions recreated.
+	// Server startup schema remains safe after finalize: archive and trigger survive, no sessions recreated.
 	if _, err := db.Exec(ctx, usersSchema); err != nil {
 		t.Fatalf("usersSchema after finalize: %v", err)
 	}
-	var constraint bool
-	if err := db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'users_polaris_identity_required' AND conrelid = 'users'::regclass)").Scan(&constraint); err != nil || !constraint {
-		t.Fatalf("identity constraint lost: %v %v", constraint, err)
+	var trigger bool
+	if err := db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'users_polaris_identity_required' AND tgrelid = 'users'::regclass AND NOT tgisinternal)").Scan(&trigger); err != nil || !trigger {
+		t.Fatalf("identity trigger lost: %v %v", trigger, err)
 	}
 	if err := db.QueryRow(ctx, "SELECT to_regclass('sessions') IS NOT NULL").Scan(&sessionsExists); err != nil || sessionsExists {
 		t.Fatalf("startup recreated sessions: %v %v", sessionsExists, err)
@@ -1407,5 +1407,59 @@ func TestMigrationCLIFinalizeCleansUpAfterBackup(t *testing.T) {
 	}
 	if rep.ArchivedPhones != 0 || rep.RevokedSessions != 0 || rep.DroppedSessionsTable || rep.ConstraintAdded {
 		t.Fatalf("second finalize not a no-op: %+v", rep)
+	}
+}
+
+// After finalize, isolated unbound rows stay recoverable and updatable: restoring an archived phone
+// (the documented recovery) and updating other columns (e.g. fillNicknames) both work, while new rows
+// without a Polaris identity are still rejected.
+func TestMigrationCLIFinalizeAllowsIsolatedRowRecoveryAndUpdates(t *testing.T) {
+	db := migrationDB(t)
+	ctx := context.Background()
+	f := newFakeManagement(t)
+	if _, err := db.Exec(ctx, `
+		INSERT INTO users (id, phone, nickname) VALUES
+			(9, '13800000009', '老李'),
+			(10, '13900000010', NULL);`); err != nil {
+		t.Fatal(err)
+	}
+	approvals := writeApprovals(t, "9,13800000009,")
+	env := migrationEnvFor(os.Getenv("TEST_DATABASE_URL"), f, approvals, "13900000010:123456")
+	bin := migrationBinary(t)
+	if res := runMigration(t, bin, []string{"apply"}, env); res.code != 0 {
+		t.Fatalf("apply exit %d: %s", res.code, res.combined)
+	}
+	if res := runMigration(t, bin, []string{"check"}, env); res.code != 0 {
+		t.Fatalf("check exit %d: %s", res.code, res.combined)
+	}
+	backup := filepath.Join(t.TempDir(), "stars-backup.dump")
+	if err := os.WriteFile(backup, []byte("pg_dump-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env["POLARIS_BACKUP_FILE"] = backup
+	if res := runMigration(t, bin, []string{"finalize"}, env); res.code != 0 {
+		t.Fatalf("finalize exit %d: %s", res.code, res.combined)
+	}
+	// Updating a non-identity column of the isolated unbound row must not hit the identity rule.
+	if _, err := db.Exec(ctx, "UPDATE users SET nickname = '默认名' WHERE id = 10 AND nickname IS NULL"); err != nil {
+		t.Fatalf("update isolated row: %v", err)
+	}
+	var nick string
+	if err := db.QueryRow(ctx, "SELECT nickname FROM users WHERE id = 10").Scan(&nick); err != nil || nick != "默认名" {
+		t.Fatalf("isolated nickname: %q %v", nick, err)
+	}
+	// The documented archived-phone restore must succeed for bound and isolated rows alike.
+	if _, err := db.Exec(ctx, `UPDATE users u SET phone = l.phone FROM polaris_legacy_phones l WHERE u.id = l.old_id AND u.phone IS NULL`); err != nil {
+		t.Fatalf("restore archived phones: %v", err)
+	}
+	for id, want := range map[int64]string{9: "13800000009", 10: "13900000010"} {
+		var phone string
+		if err := db.QueryRow(ctx, "SELECT phone FROM users WHERE id = $1", id).Scan(&phone); err != nil || phone != want {
+			t.Fatalf("restored phone %d: %q %v", id, phone, err)
+		}
+	}
+	// New rows still require a complete Polaris identity.
+	if _, err := db.Exec(ctx, "INSERT INTO users (nickname) VALUES ('无身份')"); err == nil {
+		t.Fatal("new account without Polaris identity accepted after finalize")
 	}
 }

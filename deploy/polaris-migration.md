@@ -98,10 +98,10 @@ POLARIS_BACKUP_FILE=/path/to/stars-YYYY-MM-DD.dump go run ./cmd/migrate-polaris 
 1. 再次确认未绑定账号数等于 `check` 中已明确分类的测试号数量，防止核对后并发开通；
 2. 创建 `polaris_legacy_phones (old_id, phone, archived_at)`，把 `users.phone` 的旧号码写入归档，再把 `users.phone` 置空（不删除 `users` 行、昵称、头像、绑定或业务数据）；
 3. 若旧 `sessions` 表存在，统计并按 `DROP TABLE sessions` 撤销旧会话和旧认证入口；
-4. 添加约束 `users_polaris_identity_required`（`CHECK` 要求 issuer/sub 非空且非空白，`NOT VALID`）：新写入或更新必须带完整 Polaris 身份，已存在的隔离测试号行保持原样、可恢复。隔离项和 `polaris_migration_items` 不被删除；
+4. 添加触发器 `users_polaris_identity_required`（`BEFORE INSERT OR UPDATE`）：新增账号或改变身份列时必须带非空且非空白的 issuer/sub；已存在的隔离测试号行仍可更新其他列（如恢复归档号码、补默认昵称）并保持未绑定。旧版本遗留的同名 `NOT VALID` 约束会被移除。隔离项和 `polaris_migration_items` 不被删除；
 5. 输出 `command:"finalize"`、`backupConfirmed`、`checkOk`、`loginGate`、`archivedPhones`、`revokedSessions`、`droppedSessionsTable`、`constraintAdded`、`remainingUnbound`；不含明文手机号。
 
-`finalize` 可重复运行：已归档号码不会重复计数，旧表已删则跳过，约束已存在则跳过；归档表存在后，后续 `plan`/`check` 会用归档号码继续核对。全新数据库没有 `sessions` 表，服务启动 schema 不会重建它，也不会自动执行收尾。
+`finalize` 可重复运行：已归档号码不会重复计数，旧表已删则跳过，触发器已存在则跳过；归档表存在后，后续 `plan`/`check` 会用归档号码继续核对。全新数据库没有 `sessions` 表，服务启动 schema 不会重建它，也不会自动执行收尾。
 
 ## 失败状态与隔离记录
 
@@ -131,8 +131,8 @@ FROM polaris_migration_items ORDER BY old_id;
 ## 恢复办法
 
 - **原始数据**：`plan`/`apply`/`check` 阶段工具只填两个身份列，昵称、头像、轨迹、标注组、标注、照片、公开状态、队伍归属和旧 `phone` 都不动，隔离项原行也不动；`finalize` 只把旧 `phone` 归档后置空并删除旧 `sessions`。全量回退用 `deploy/README.md` 的备份/恢复（切换前先 `scripts/backup-db.sh` 并试恢复）；媒体目录 `deploy/images/` 一并备份。
-- **恢复旧手机号归档**：仅在受控复核时按旧 ID 恢复，例如 `UPDATE users u SET phone = l.phone FROM polaris_legacy_phones l WHERE u.id = l.old_id AND u.phone IS NULL;`。归档表不随 `users` 删除而级联，保留可追溯性。
-- **解除工具写入的绑定**（仅在开放新登录前、按隔离记录人工执行）：
+- **恢复旧手机号归档**：仅在受控复核时按旧 ID 恢复，例如 `UPDATE users u SET phone = l.phone FROM polaris_legacy_phones l WHERE u.id = l.old_id AND u.phone IS NULL;`。归档表不随 `users` 删除而级联，保留可追溯性。`finalize` 之后该语句仍可执行，包括仍未绑定的隔离行（身份触发器只约束新行和身份列变更，不限制其他列更新）。
+- **解除工具写入的绑定**（仅在开放新登录前、按隔离记录人工执行；须在 `finalize` 之前完成。`finalize` 之后触发器禁止清空已有身份列，若确需回退，先 `DROP TRIGGER users_polaris_identity_required ON users`，改完后在开放新登录前重跑 `finalize` 恢复触发器）：
 
 ```sql
 UPDATE users u SET polaris_issuer = NULL, polaris_sub = NULL
@@ -227,5 +227,5 @@ WHERE issuer = '<POLARIS_ISSUER>' AND sub = '<SUB>';                          --
 1. 在一次性实例用合成主体创建账号、同步轨迹和照片、加队伍并在两台设备保持登录，然后从 Polaris 触发账号删除。
 2. 制造一次投递失败（例如让媒体目录暂时不可写）：确认首次投递返回 5xx，旧访问令牌立即得到 401 `account_deleted`，账号与云端数据已在事务中清除，`pending_media_deletions` 仍保留文件标识，Polaris 自动退避重试；重试不会丢失标识或报告完成。
 3. 恢复媒体可写并等待 Polaris 重试：确认返回 2xx、`pending_media_deletions` 清空、媒体文件已删除；已重新认证的新账号不会被同一事件的迟到重试误删（按 `event_id` + 主体幂等）。
-4. 模拟 `webhook.failed`（投递已放弃）：先按上面的 SQL 核对 `users` 是否仍有该 `sub`，必要时只读核对 Polaris Management API 确认该 `sub` 已删除；确认后用受控运维机以 `POLARIS_WEBHOOK_SECRET` 对同 issuer 的端点重发一条带**新** `webhook-id` 的已签名 `user.deleted`（原事件已重试过，新 ID 会重新触发同一幂等清理），核对账号、公开轨迹、队伍媒体与文件均清除，并记录事件 ID。不要手工把 `polaris_deletions.deleted_at` 改早；重开必须依赖删除后新登录的 ID token `auth_time` 严格晚于该时间。
+4. 模拟 `webhook.failed`（投递已放弃）：先按上面的 SQL 核对 `users` 是否仍有该 `sub`，必要时只读核对 Polaris Management API 确认该 `sub` 已删除；确认后用受控运维机以 `POLARIS_WEBHOOK_SECRET` 对同 issuer 的端点重发一条带**新** `webhook-id` 的已签名 `user.deleted`（原事件已重试过，新 ID 会重新触发同一幂等清理），核对账号、公开轨迹、队伍媒体与文件均清除，并记录事件 ID。不要手工把 `polaris_deletions.deleted_at` 改早；重发带原删除时间戳的迟到事件或补偿事件不会删除已重开账号，也不会把 `deleted_at` 改早。重开必须依赖删除后新登录的 ID token `auth_time` 严格晚于该时间。
 5. 核对重开：用旧设备/旧 `sid` 刷新得到的访问令牌访问应得到 401 `account_deleted`；只有删除后重新登录得到的 `sid` 及匹配的 ID token 登录证明可开通新的空账号，本机同步仍需按 05 提示确认。记录主体 `sub`、事件 ID、投递状态、清理结果和重开结果；真实用户数据不得用于演练。

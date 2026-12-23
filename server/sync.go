@@ -436,25 +436,33 @@ func deleteSubjectTx(ctx context.Context, tx pgx.Tx, issuer, sub string, deleted
 
 // deleteSubjectLockedTx is deleteSubjectTx after the caller holds the subject advisory lock.
 func deleteSubjectLockedTx(ctx context.Context, tx pgx.Tx, issuer, sub string, deletedAt time.Time) (userID int64, media []pendingMedia, err error) {
-	err = tx.QueryRow(ctx, `SELECT id FROM users WHERE polaris_issuer = $1 AND polaris_sub = $2 FOR UPDATE`, issuer, sub).Scan(&userID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		userID, err = 0, nil
-	} else if err != nil {
+	var latest time.Time
+	hasLatest := true
+	err = tx.QueryRow(ctx, `SELECT deleted_at FROM polaris_deletions WHERE issuer = $1 AND sub = $2`, issuer, sub).Scan(&latest)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		hasLatest, err = false, nil
+	case err != nil:
 		return 0, nil, err
 	}
-	if userID != 0 {
-		if err := cleanupUserTx(ctx, tx, userID, issuer, sub); err != nil {
+	// A late event no newer than the recorded deletion is already applied: leave any current
+	// (reopened) account alone; the deletion time never moves earlier.
+	if !hasLatest || deletedAt.After(latest) {
+		err = tx.QueryRow(ctx, `SELECT id FROM users WHERE polaris_issuer = $1 AND polaris_sub = $2 FOR UPDATE`, issuer, sub).Scan(&userID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			userID, err = 0, nil
+		} else if err != nil {
 			return 0, nil, err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO polaris_deletions (issuer, sub, deleted_at) VALUES ($1, $2, $3)
-			ON CONFLICT (issuer, sub) DO UPDATE SET deleted_at = EXCLUDED.deleted_at`, issuer, sub, deletedAt); err != nil {
-			return 0, nil, err
+		if userID != 0 {
+			if err := cleanupUserTx(ctx, tx, userID, issuer, sub); err != nil {
+				return 0, nil, err
+			}
 		}
-	} else {
-		if _, err := tx.Exec(ctx, `INSERT INTO polaris_deletions (issuer, sub, deleted_at) VALUES ($1, $2, $3)
-			ON CONFLICT (issuer, sub) DO NOTHING`, issuer, sub, deletedAt); err != nil {
-			return 0, nil, err
-		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO polaris_deletions (issuer, sub, deleted_at) VALUES ($1, $2, $3)
+		ON CONFLICT (issuer, sub) DO UPDATE SET deleted_at = GREATEST(polaris_deletions.deleted_at, EXCLUDED.deleted_at)`, issuer, sub, deletedAt); err != nil {
+		return 0, nil, err
 	}
 	rows, err := tx.Query(ctx, `SELECT kind, id FROM pending_media_deletions WHERE issuer = $1 AND sub = $2 ORDER BY kind, id`, issuer, sub)
 	if err != nil {

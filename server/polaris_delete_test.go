@@ -565,6 +565,65 @@ func TestPolarisWebhookRetryAfterMediaFailureKeepsReopenedAccount(t *testing.T) 
 	}
 }
 
+// A retry of an event whose cleanup already committed (cleaned_at set, e.g. handled by another replica
+// or before a crash) still resolves the subject's account and cuts that account's live sockets where possible.
+func TestPolarisWebhookCleanedEventRetryCutsSubjectSockets(t *testing.T) {
+	op := newFakePolaris(t)
+	h, _, cl, _ := polarisDeleteServer(t, op)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	sub := "subject-cleaned-retry"
+	oldTok := op.accessToken(t, map[string]any{"sub": sub, "sid": "sid-old"})
+	if w := do(h, "POST", "/v1/me", oldTok, ""); w.Code != 200 {
+		t.Fatalf("provision: %d %s", w.Code, w.Body)
+	}
+	w := do(h, "POST", "/v1/sync/photos", oldTok, string(testJPEG(t, 64, 64)))
+	var p api.Photo
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &p) != nil {
+		t.Fatalf("photo: %d %s", w.Code, w.Body)
+	}
+	photoPath := cl.photoPath(p.Photo)
+	if err := os.Remove(photoPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(photoPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(photoPath, "keep"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Second)
+	body := deletedEvent(sub, at)
+	// First delivery commits cleanup (cleaned_at) but fails media removal, leaving the event cleaned but unprocessed.
+	if w := webhookPost(h, "evt-cleaned-retry", time.Now(), body, testWebhookSecret); w.Code/100 == 2 {
+		t.Fatalf("stuck webhook succeeded: %d %s", w.Code, w.Body)
+	}
+	// Reopen and connect the subject's current account; retry the already-cleaned event.
+	freshTok := op.accessToken(t, map[string]any{"sub": sub, "sid": "sid-fresh"})
+	fresh := op.idToken(t, map[string]any{"sub": sub, "sid": "sid-fresh", "auth_time": at.Unix() + 1})
+	if w := sendWithHeaders(h, "POST", "/v1/me", freshTok, "", "X-Polaris-Id-Token", fresh); w.Code != 200 {
+		t.Fatalf("reopen: %d %s", w.Code, w.Body)
+	}
+	tm := teamOf(t, do(h, "POST", "/v1/teams", freshTok, `{}`))
+	conn := dial(t, srv, path(tm, "/live"), freshTok)
+	defer conn.Close(websocket.StatusNormalClosure, "")
+	next(t, conn)
+	if err := os.RemoveAll(photoPath); err != nil {
+		t.Fatal(err)
+	}
+	if w := webhookPost(h, "evt-cleaned-retry", time.Now(), body, testWebhookSecret); w.Code/100 != 2 {
+		t.Fatalf("cleaned event retry: %d %s", w.Code, w.Body)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+		t.Fatalf("subject socket not cut on cleaned-event retry: %v", err)
+	}
+	if w := do(h, "GET", "/v1/me", freshTok, ""); w.Code != 200 {
+		t.Fatalf("cleaned retry removed reopened account: %d %s", w.Code, w.Body)
+	}
+}
+
 // Deleting from either entry closes every live team socket of that user at once, leaving teammates connected.
 func TestLiveDeletionClosesConnections(t *testing.T) {
 	op := newFakePolaris(t)
@@ -708,6 +767,76 @@ func TestPolarisWebhookDeletionUsesSubjectNotPhone(t *testing.T) {
 	var phoneHolders int
 	if err := db.QueryRow(ctx, "SELECT count(*) FROM users WHERE polaris_sub = 'new-phone-sub'").Scan(&phoneHolders); err != nil || phoneHolders != 1 {
 		t.Fatalf("new sub rows: %d %v", phoneHolders, err)
+	}
+}
+
+// A delayed deletion event whose timestamp predates an already-applied later deletion is treated as
+// already applied: it neither deletes a legitimately reopened account nor moves deleted_at earlier.
+// The documented compensation resend (new webhook-id, original deletion timestamp) obeys the same rule.
+func TestPolarisWebhookLateDeletionKeepsReopenedAccountAndLatestTime(t *testing.T) {
+	op := newFakePolaris(t)
+	h, db, _, _ := polarisDeleteServer(t, op)
+	ctx := context.Background()
+	sub := "subject-late"
+	oldTok := op.accessToken(t, map[string]any{"sub": sub, "sid": "sid-old"})
+	if w := do(h, "POST", "/v1/me", oldTok, ""); w.Code != 200 {
+		t.Fatalf("provision: %d %s", w.Code, w.Body)
+	}
+	t1 := time.Now().UTC().Truncate(time.Second).Add(-300 * time.Second)
+	t2 := t1.Add(180 * time.Second)
+	body2 := deletedEvent(sub, t2)
+	if w := webhookPost(h, "evt-latest", time.Now(), body2, testWebhookSecret); w.Code/100 != 2 {
+		t.Fatalf("webhook T2: %d %s", w.Code, w.Body)
+	}
+	if w := do(h, "GET", "/v1/me", oldTok, ""); w.Code != 401 || !strings.Contains(w.Body.String(), `"account_deleted"`) {
+		t.Fatalf("old token after T2: %d %s", w.Code, w.Body)
+	}
+	// Re-authenticate and reopen after T2.
+	freshTok := op.accessToken(t, map[string]any{"sub": sub, "sid": "sid-fresh"})
+	freshID := op.idToken(t, map[string]any{"sub": sub, "sid": "sid-fresh", "auth_time": t2.Unix() + 60})
+	w := sendWithHeaders(h, "POST", "/v1/me", freshTok, "", "X-Polaris-Id-Token", freshID)
+	if w.Code != 200 {
+		t.Fatalf("reopen: %d %s", w.Code, w.Body)
+	}
+	var reopened struct {
+		Id int64 `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &reopened); err != nil || reopened.Id == 0 {
+		t.Fatalf("reopened id: %d %v %s", reopened.Id, err, w.Body)
+	}
+	body1 := deletedEvent(sub, t1)
+	// A late webhook for the earlier deletion T1 arrives after the reopen.
+	if w := webhookPost(h, "evt-late", time.Now(), body1, testWebhookSecret); w.Code/100 != 2 {
+		t.Fatalf("late webhook T1: %d %s", w.Code, w.Body)
+	}
+	// The compensation procedure resends the original deletion under a new webhook-id.
+	if w := webhookPost(h, "evt-compensation", time.Now(), body1, testWebhookSecret); w.Code/100 != 2 {
+		t.Fatalf("compensation webhook T1: %d %s", w.Code, w.Body)
+	}
+	if w := do(h, "GET", "/v1/me", freshTok, ""); w.Code != 200 {
+		t.Fatalf("late deletion removed reopened account: %d %s", w.Code, w.Body)
+	}
+	var got struct {
+		Id int64 `json:"id"`
+	}
+	if err := json.Unmarshal(do(h, "GET", "/v1/me", freshTok, "").Body.Bytes(), &got); err != nil || got.Id != reopened.Id {
+		t.Fatalf("reopened id changed: %d (want %d) err %v", got.Id, reopened.Id, err)
+	}
+	var deletedAt time.Time
+	if err := db.QueryRow(ctx, "SELECT deleted_at FROM polaris_deletions WHERE issuer = $1 AND sub = $2", op.URL, sub).Scan(&deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	if !deletedAt.Equal(t2) {
+		t.Fatalf("deleted_at = %v, want latest %v", deletedAt, t2)
+	}
+	// The old-session auth_time rule still uses T2: a login between T1 and T2 is refused, after T2 accepted.
+	between := op.idToken(t, map[string]any{"sub": sub, "sid": "sid-fresh", "auth_time": t1.Unix() + 60})
+	if w := sendWithHeaders(h, "POST", "/v1/me", freshTok, "", "X-Polaris-Id-Token", between); w.Code != 401 || !strings.Contains(w.Body.String(), `"reauth_required"`) {
+		t.Fatalf("proof between T1 and T2: %d %s", w.Code, w.Body)
+	}
+	after := op.idToken(t, map[string]any{"sub": sub, "sid": "sid-fresh", "auth_time": t2.Unix() + 90})
+	if w := sendWithHeaders(h, "POST", "/v1/me", freshTok, "", "X-Polaris-Id-Token", after); w.Code != 200 {
+		t.Fatalf("proof after T2: %d %s", w.Code, w.Body)
 	}
 }
 

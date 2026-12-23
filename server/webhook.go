@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -156,6 +157,15 @@ func (s *server) processPolarisDeleted(ctx context.Context, eventID, issuer, sub
 				return err
 			}
 		} else {
+			// Cleanup already committed (another replica or before a crash): resolve the subject's
+			// current account so a retry still cuts its sockets where possible.
+			err := tx.QueryRow(ctx, `SELECT id FROM users WHERE polaris_issuer = $1 AND polaris_sub = $2`, issuer, sub).Scan(&userID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if errors.Is(err, pgx.ErrNoRows) {
+				userID = 0
+			}
 			rows, err := tx.Query(ctx, `SELECT kind, id FROM pending_media_deletions WHERE issuer = $1 AND sub = $2 ORDER BY kind, id`, issuer, sub)
 			if err != nil {
 				return err
