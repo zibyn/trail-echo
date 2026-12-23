@@ -242,6 +242,7 @@ object CloudSync {
   }
 
   private class SyncStopped : Exception()
+  private class AccountDeleted(val account: Account) : Exception()
 
   /**
    * Watches the process's account session: an explicit sign-out or account switch stops the current batch and cancels
@@ -387,16 +388,16 @@ object CloudSync {
       if (token == stopGeneration) failed.value = false
     } catch (_: SyncStopped) {
       failed.value = false
+    } catch (e: AccountDeleted) {
+      if (token == stopGeneration) {
+        // The server explicitly said this account was deleted: stop uploading, keep local records and the
+        // ownership fact for 05's reopen consent, and clear the account association. No retry.
+        forget(app, e.account)
+        scope.launch { env.session(app).invalidate(e.account, SignOutReason.Remote) }
+      }
     } catch (e: Throwable) {
       if (token != stopGeneration) return
       val session = env.session(app)
-      // The server explicitly said this account was deleted: stop uploading, keep local records and the
-      // ownership fact for 05's reopen consent, and clear the account association. No retry.
-      if (e is OfflineError && e.code == "account_deleted") {
-        forget(app)
-        scope.launch { session.invalidate(SignOutReason.Remote) }
-        return
-      }
       val prefs = prefsOf(app)
       val current = session.account.value
       val owner = ownerOf(prefs)
@@ -475,11 +476,9 @@ object CloudSync {
     return SyncPermission.Enabled
   }
 
-  /** Turns 同步 on for [account]; never resets or uploads anything when ownership needs consent. */
-  fun enable(context: Context, account: Account): SyncPermission = onSignedIn(context, account)
-
   /** 注销账号 done: keep the local records and the ownership fact, but ask before ever uploading them again. */
-  fun forget(context: Context) {
+  fun forget(context: Context, account: Account) {
+    if (!account.sameSession(env.session(context).account.value)) return
     val prefs = prefsOf(context)
     prefs.edit().putBoolean(PREF_SYNC, false).putBoolean(PREF_SYNC_DELETED, true).remove(PREF_SYNC_LAST).apply()
     stop()
@@ -501,9 +500,14 @@ object CloudSync {
     checkActive(ctx, account, token)
     val api = env.api(ctx)
     val db = env.db(ctx)
-    runBlocking {
-      push(ctx, prefs, api, account, db, token)
-      pull(ctx, prefs, api, account, db, token)
+    try {
+      runBlocking {
+        push(ctx, prefs, api, account, db, token)
+        pull(ctx, prefs, api, account, db, token)
+      }
+    } catch (e: OfflineError) {
+      if (e.code == "account_deleted") throw AccountDeleted(account)
+      throw e
     }
     checkActive(ctx, account, token)
     prefs.edit().putLong(PREF_SYNC_LAST, System.currentTimeMillis()).apply()

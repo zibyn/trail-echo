@@ -404,7 +404,7 @@ class SyncOwnershipTest {
     db.pushed("waypoint", wp, SYNC_ALL, w.edits)
     val pendingBefore = db.addWaypoint(null, 3500, 34.5, 108.0, null).also { db.updateWaypoint(it, "离线新标注", "", null) }
 
-    CloudSync.forget(app)
+    CloudSync.forget(app, acct)
     assertEquals(SyncOwnership(ENV, 11), CloudSync.ownership(app))
     assertTrue(prefs.getBoolean(PREF_SYNC_DELETED, false))
     assertFalse(prefs.getBoolean(PREF_SYNC, true))
@@ -618,7 +618,7 @@ class SyncOwnershipTest {
     val retry = queued.last { !it.cancelled && !it.ran }
     assertEquals(300_000L, retry.delayMs)
 
-    runBlocking { session.invalidate(SignOutReason.Remote) }
+    runBlocking { session.invalidate(acct, SignOutReason.Remote) }
 
     assertNull(session.account.value)
     assertTrue(retry.cancelled)
@@ -856,6 +856,29 @@ class SyncOwnershipTest {
     assertTrue(requests.all { it.headers[HttpHeaders.Authorization] == "Bearer at2" })
     assertEquals(emptyList<PendingTrack>(), db.pendingTracks())
     assertEquals(8L, prefs.getLong(PREF_SYNC_CURSOR, 0))
+  }
+
+  // A stale account_deleted response from the previous account must not forget or stop the newly signed-in one.
+  @Test fun staleAccountForgetDoesNotAffectTheNewAccountsSessionOrSyncState() {
+    val acctA = signIn(24, "甲", "+86 138****0024")
+    assertEquals(SyncPermission.Enabled, CloudSync.onSignedIn(app, acctA))
+    val acctB = signIn(25, "乙", "+86 139****0025")
+    assertEquals(
+      SyncPermission.NeedsConsent(SyncConsentReason.DifferentAccount, SyncUploadScope(0, 0, 0, 0)),
+      CloudSync.onSignedIn(app, acctB),
+    )
+    assertEquals(SyncPermission.Enabled, CloudSync.consent(app, acctB))
+    val queuedForB = queued.lastOrNull { !it.ran && !it.cancelled }
+    assertNotNull(queuedForB)
+
+    CloudSync.forget(app, acctA)
+
+    assertEquals(acctB, session.account.value)
+    assertEquals("at1", runBlocking { acctB.token() })
+    assertTrue(prefs.getBoolean(PREF_SYNC, false))
+    assertFalse(prefs.getBoolean(PREF_SYNC_DELETED, false))
+    assertEquals(SyncOwnership(ENV, 25), CloudSync.ownership(app))
+    assertFalse(queuedForB!!.cancelled)
   }
 
   // A confirmed account_deleted result from the server stops uploading, keeps the local data and

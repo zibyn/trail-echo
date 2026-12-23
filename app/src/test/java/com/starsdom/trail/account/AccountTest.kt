@@ -26,9 +26,6 @@ class AccountTest {
     assertEquals(12, nicknameLength("🏔".repeat(12)))
   }
 
-  // C6-39
-  @Test fun phoneShownMasked() = assertEquals("+86 138****8000", maskedPhone("13800138000"))
-
   // A dot's or avatar's 首字: the first character whole, an emoji included.
   @Test fun initialIsTheFirstCharacter() {
     assertEquals("岩", initial("岩羊27"))

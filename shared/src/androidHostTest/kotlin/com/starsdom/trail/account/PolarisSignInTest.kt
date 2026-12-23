@@ -378,7 +378,7 @@ class PolarisSignInTest {
     polarisServer.handlers["/token"] = { json(tokens(1)) }
     api.handler = { json("""{"id":10,"nickname":"岩羊10"}""") }
     val polaris = polarisServer.auth(passkeys)
-    val si = PolarisSignIn(polaris, session) { token ->
+    val si = PolarisSignIn(polaris, session) { token, _ ->
       api.baseApi().postMe(block = { bearerAuth(token) }).body()
     }
     assertTrue(si.passkeysAvailable())
