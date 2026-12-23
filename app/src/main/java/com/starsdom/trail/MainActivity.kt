@@ -122,6 +122,7 @@ import com.starsdom.trail.account.AvatarCropScreen
 import com.starsdom.trail.account.Crop
 import com.starsdom.trail.account.LocalAvatars
 import com.starsdom.trail.account.RestoreResult
+import com.starsdom.trail.account.SyncConsentSheet
 import com.starsdom.trail.map.Basemap
 import com.starsdom.trail.map.Compass
 import com.starsdom.trail.map.Crosshair
@@ -280,9 +281,10 @@ import com.starsdom.trail.track.NameSheet
 import com.starsdom.trail.track.OFF_TRACK_M
 import com.starsdom.trail.track.PREF_OVERLAYS
 import com.starsdom.trail.track.PREF_SYNC
-import com.starsdom.trail.track.PREF_SYNC_ACCOUNT
 import com.starsdom.trail.track.PREF_SYNC_LAST
 import com.starsdom.trail.track.PREF_SYNC_MOBILE_PHOTOS
+import com.starsdom.trail.track.SyncConsent
+import com.starsdom.trail.track.SyncPermission
 import com.starsdom.trail.track.ParsedTrack
 import com.starsdom.trail.track.PublicSheet
 import com.starsdom.trail.track.Read
@@ -456,6 +458,9 @@ class MainActivity : ComponentActivity() {
   } }
   /** 同步 on (§2.12), and photos over mobile data too. */
   private var syncOn by mutableStateOf(false)
+  /** Sync is off until the user confirms the target account and what local data will upload. */
+  private var syncNeedsConsent by mutableStateOf(false)
+  private var syncConsent by mutableStateOf<SyncConsent?>(null)
   private var mobilePhotos by mutableStateOf(false)
   /** §2.2 layer drawer choices, kept in prefs. */
   private var basemap by mutableStateOf(Basemap.Terrain)
@@ -705,15 +710,17 @@ class MainActivity : ComponentActivity() {
     nickname = account?.nickname
     myAvatar = account?.avatar
     if (legacyCleared) {
-      // Old synced ownership waits for ticket 05: stop automatic upload, keep local data and the ownership fact.
+      // Old synced ownership waits for consent: stop automatic upload, keep local data and the ownership fact.
       prefs.edit().putBoolean(PREF_SYNC, false).apply()
     }
     // Another phone may have changed the 昵称 or 头像 since.
     if (savedInstanceState == null) account?.let(::fetchMe)
-    syncOn = if (legacyCleared) false else prefs.getBoolean(PREF_SYNC, false)
+    val permission = CloudSync.permission(this, account)
+    syncOn = permission == SyncPermission.Enabled
+    syncNeedsConsent = permission is SyncPermission.NeedsConsent
     mobilePhotos = prefs.getBoolean(PREF_SYNC_MOBILE_PHOTOS, false)
-    // §2.12: syncs on opening the app; not before 05 after an old ownership was cleared.
-    if (savedInstanceState == null && !legacyCleared) CloudSync.request(this)
+    // §2.12: syncs on opening the app, once ownership for this account is proven.
+    if (savedInstanceState == null && syncOn) CloudSync.request(this)
     lifecycleScope.launch { accounts.account.collect { onSessionAccount(it) } }
     trails = prefs.getBoolean(PREF_TRAILS, true)
     // Asked by team once; the account's 昵称 is the name now (#184).
@@ -1882,6 +1889,7 @@ class MainActivity : ComponentActivity() {
                   // C6-45: back to 设置.
                   onLogout = { logout(); pages.remove(Page.Login); hint = Hint(getString(R.string.hint_logged_out)) },
                   sync = syncOn,
+                  syncNeedsConsent = syncNeedsConsent,
                   lastSync = remember(pulled) { lastSyncText() },
                   onSync = ::setSync,
                   mobilePhotos = mobilePhotos,
@@ -1894,6 +1902,8 @@ class MainActivity : ComponentActivity() {
                   onDeleted = {
                     CloudSync.forget(this@MainActivity)
                     syncOn = false
+                    syncNeedsConsent = false
+                    syncConsent = null
                     quitTeam()
                     avatars.clear()
                     account = null
@@ -2083,6 +2093,15 @@ class MainActivity : ComponentActivity() {
               thread { runCatching { runBlocking { checkForUpdate(prefs, force = true) } } }
               pages.open(Page.About)
             }, onDismiss = { ClientOutdated.prompt.value = false })
+          }
+          syncConsent?.let { consent ->
+            BackHandler { syncConsent = null }
+            SyncConsentSheet(
+              consent.account, consent.reason, consent.upload,
+              onConfirm = ::confirmSyncConsent,
+              onCancel = { syncConsent = null },
+              modifier = Modifier.align(Alignment.BottomCenter),
+            )
           }
         }
       }
@@ -2527,9 +2546,13 @@ class MainActivity : ComponentActivity() {
 
   /** 公开轨迹 (§2.8) or 撤回 ([public] false): the server gets it with 同步, so that comes first. */
   private fun togglePublic(id: Long, public: Boolean) {
-    // C2-72: straight to 登录 (or 同步), which says why.
-    if (account == null || !syncOn) {
+    // C2-72: straight to 登录 (or 同步), which says why; unproven ownership asks before anything is published.
+    if (account == null) {
       pages.open(Page.Login)
+      return
+    }
+    if (!syncOn) {
+      if (syncNeedsConsent) showSyncConsent() else pages.open(Page.Login)
       return
     }
     // C2-73: the 「已公开」 tag shows or goes in place.
@@ -2635,7 +2658,7 @@ class MainActivity : ComponentActivity() {
     teamSession.forget()
   }
 
-  /** A successful sign-in: the account is already published by the session; bring up sync carefully for old ownership. */
+  /** A successful sign-in: auto-sync only for a new install or proven same account; otherwise ask first. */
   private fun onSignedIn(acct: Account) {
     if (account != null && !account!!.sameSession(acct)) { quitTeam(); avatars.clear() }
     account = acct
@@ -2643,15 +2666,26 @@ class MainActivity : ComponentActivity() {
     myAvatar = acct.avatar
     pages.remove(Page.Login)
     loginForTeam = false
-    val stored = prefs.getString(PREF_SYNC_ACCOUNT, null)
-    if (legacyCleared || (stored != null && stored != acct.identity)) {
-      // Ticket 05 asks before uploading local data under a different or legacy owner.
-      setSync(false)
-      hint = Hint(getString(R.string.hint_logged_in))
-    } else {
-      // C6-31: 同步 comes on with it (§8.6 第 6 条). A 建队 / 加入 it was asked for, the 队伍页 now carries out.
-      hint = Hint(getString(R.string.hint_logged_in_syncing))
-      setSync(true)
+    when (val permission = CloudSync.onSignedIn(this, acct)) {
+      SyncPermission.Enabled -> {
+        syncOn = true
+        syncNeedsConsent = false
+        syncConsent = null
+        // C6-31: 同步 comes on with it (§8.6 第 6 条). A 建队 / 加入 it was asked for, the 队伍页 now carries out.
+        hint = Hint(getString(R.string.hint_logged_in_syncing))
+      }
+      is SyncPermission.NeedsConsent -> {
+        syncOn = false
+        syncNeedsConsent = true
+        syncConsent = SyncConsent(acct, permission.reason, permission.upload)
+        hint = Hint(getString(R.string.hint_logged_in))
+      }
+      SyncPermission.Off -> {
+        syncOn = false
+        syncNeedsConsent = false
+        syncConsent = null
+        hint = Hint(getString(R.string.hint_logged_in))
+      }
     }
   }
 
@@ -2659,6 +2693,12 @@ class MainActivity : ComponentActivity() {
   private fun onSessionAccount(next: Account?) {
     val previous = account
     if (next == previous) return
+    val changedSession = previous != null && (next == null || !previous.sameSession(next))
+    if (changedSession) {
+      CloudSync.stop()
+      syncConsent = null
+      syncNeedsConsent = false
+    }
     account = next
     if (next == null) {
       if (previous != null) {
@@ -2667,13 +2707,18 @@ class MainActivity : ComponentActivity() {
         avatars.clear()
         quitTeam()
         syncOn = false
+        syncNeedsConsent = false
+        syncConsent = null
         prefs.edit().putBoolean(PREF_SYNC, false).apply()
       }
       return
     }
-    if (previous != null && !previous.sameSession(next)) {
+    if (changedSession) {
       avatars.clear()
       quitTeam()
+      syncOn = false
+    } else if (previous == null) {
+      syncOn = false
     }
     nickname = next.nickname
     myAvatar = next.avatar
@@ -2742,6 +2787,8 @@ class MainActivity : ComponentActivity() {
     if (account == null) return
     quitTeam()
     setSync(false)
+    syncNeedsConsent = false
+    syncConsent = null
     avatars.clear()
     account = null
     nickname = null
@@ -2749,22 +2796,59 @@ class MainActivity : ComponentActivity() {
     lifecycleScope.launch { accounts.signOut() }
   }
 
-  /** 开启同步 / 关闭同步 (§2.12); turning it on uploads what's only on this phone under the same owner. */
+  /** 开启同步 / 关闭同步 (§2.12); on needs proven ownership (or the consent prompt), off keeps local data. */
   private fun setSync(on: Boolean) {
     val acct = account
     if (on && acct != null) {
-      val stored = prefs.getString(PREF_SYNC_ACCOUNT, null)
-      if (legacyCleared || (stored != null && stored != acct.identity)) {
-        // 05 decides ownership and asks before uploading a legacy or different account's local data.
-        syncOn = false
-        prefs.edit().putBoolean(PREF_SYNC, false).apply()
-        return
+      when (val permission = CloudSync.setEnabled(this, acct, true)) {
+        SyncPermission.Enabled -> {
+          syncOn = true
+          syncNeedsConsent = false
+          syncConsent = null
+        }
+        is SyncPermission.NeedsConsent -> {
+          syncOn = false
+          syncNeedsConsent = true
+          syncConsent = SyncConsent(acct, permission.reason, permission.upload)
+        }
+        SyncPermission.Off -> syncOn = false
       }
-      syncOn = true
-      CloudSync.enable(this, acct)
     } else {
+      if (acct != null) CloudSync.setEnabled(this, acct, false)
       syncOn = false
-      prefs.edit().putBoolean(PREF_SYNC, false).apply()
+      if (!on) syncConsent = null
+    }
+  }
+
+  private fun showSyncConsent() {
+    val acct = account ?: return
+    val permission = CloudSync.permission(this, acct)
+    if (permission is SyncPermission.NeedsConsent) {
+      syncNeedsConsent = true
+      syncConsent = SyncConsent(acct, permission.reason, permission.upload)
+    }
+  }
+
+  private fun confirmSyncConsent() {
+    val acct = account
+    val consent = syncConsent
+    if (acct == null || consent == null || !acct.sameSession(consent.account)) { syncConsent = null; return }
+    when (val permission = CloudSync.consent(this, acct)) {
+      SyncPermission.Enabled -> {
+        syncOn = true
+        syncNeedsConsent = false
+        syncConsent = null
+      }
+      is SyncPermission.NeedsConsent -> {
+        syncOn = false
+        syncNeedsConsent = true
+        syncConsent = SyncConsent(acct, permission.reason, permission.upload)
+      }
+      SyncPermission.Off -> {
+        syncOn = false
+        syncNeedsConsent = false
+        syncConsent = null
+      }
     }
   }
 

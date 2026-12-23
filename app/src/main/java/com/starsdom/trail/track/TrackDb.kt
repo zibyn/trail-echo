@@ -17,7 +17,7 @@ import kotlinx.coroutines.flow.update
 enum class Trash(val table: String) { Track("track"), Group("waypoint_group"), Waypoint("waypoint") }
 
 /** The tracks database: one for the whole process ([get]), its connection kept open; tests make their own. */
-class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.db", null, 12) {
+class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.db", null, 13) {
   companion object {
     @Volatile private var instance: TrackDb? = null
 
@@ -60,6 +60,13 @@ class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.
     if (oldVersion < 10) addedColumn(db)
     if (oldVersion < 11) importedColumn(db)
     if (oldVersion < 12) trashedColumns(db)
+    if (oldVersion < 13) syncDirtyBits(db)
+  }
+
+  // Each table's dirty bits: a 轨迹 has no group bit, a 标注组 only a name.
+  private fun syncDirtyBits(db: SQLiteDatabase) {
+    db.execSQL("UPDATE track SET dirty = dirty & $SYNC_TRACK")
+    db.execSQL("UPDATE waypoint_group SET dirty = dirty & $SYNC_NAME")
   }
 
   // 软删除 (ux-v3 §8.5 第 15 条): when it was deleted (0: it wasn't). Hidden here at once, deleted for good — and so
@@ -116,7 +123,7 @@ class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.
   private fun waypointGroups(db: SQLiteDatabase) {
     db.execSQL(
       "CREATE TABLE waypoint_group (id INTEGER PRIMARY KEY, uuid TEXT, name TEXT NOT NULL, shown INTEGER NOT NULL DEFAULT 1, " +
-        "synced INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT $SYNC_ALL, edits INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)"
+        "synced INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT $SYNC_NAME, edits INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)"
     )
     db.execSQL("CREATE UNIQUE INDEX waypoint_group_uuid ON waypoint_group(uuid)")
     db.execSQL("CREATE TRIGGER waypoint_group_uuid AFTER INSERT ON waypoint_group WHEN NEW.uuid IS NULL BEGIN UPDATE waypoint_group SET uuid = lower(hex(randomblob(16))) WHERE id = NEW.id; END")
@@ -144,7 +151,7 @@ class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.
       db.execSQL("CREATE UNIQUE INDEX ${t}_uuid ON $t(uuid)")
       db.execSQL("CREATE TRIGGER ${t}_uuid AFTER INSERT ON $t WHEN NEW.uuid IS NULL BEGIN UPDATE $t SET uuid = lower(hex(randomblob(16))) WHERE id = NEW.id; END")
       db.execSQL("ALTER TABLE $t ADD COLUMN synced INTEGER NOT NULL DEFAULT 0")
-      db.execSQL("ALTER TABLE $t ADD COLUMN dirty INTEGER NOT NULL DEFAULT $SYNC_ALL")
+      db.execSQL("ALTER TABLE $t ADD COLUMN dirty INTEGER NOT NULL DEFAULT ${if (t == "track") SYNC_TRACK else SYNC_ALL}")
       db.execSQL("ALTER TABLE $t ADD COLUMN edits INTEGER NOT NULL DEFAULT 0")
     }
     db.execSQL("ALTER TABLE waypoint ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
@@ -634,6 +641,31 @@ class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.
     writableDatabase.delete("track", "id = ? AND deleted", arrayOf(id.toString()))
   }
 
+  /** Whether this phone has ever pushed anything to a 山应 account (or a pull left a synced row). */
+  fun hasSyncedData(): Boolean =
+    readableDatabase.rawQuery(
+      "SELECT (SELECT count(*) FROM track WHERE synced = 1) + (SELECT count(*) FROM waypoint WHERE synced = 1) + " +
+        "(SELECT count(*) FROM waypoint_group WHERE synced = 1)",
+      null,
+    ).use { c -> c.moveToFirst() && c.getInt(0) > 0 }
+
+  /** What confirming sync under a target account will upload: visible local tracks, 标注, photos and groups. */
+  fun uploadScope(): SyncUploadScope {
+    val visibleWaypoints = "FROM waypoint w LEFT JOIN track t ON t.id = w.track_id LEFT JOIN waypoint_group g ON g.id = w.group_id " +
+      "WHERE NOT w.deleted AND w.trashed = 0 AND coalesce(t.trashed, 0) = 0 AND coalesce(g.trashed, 0) = 0"
+    return readableDatabase.rawQuery(
+      "SELECT " +
+        "(SELECT count(*) FROM track WHERE ended_at IS NOT NULL AND NOT deleted AND trashed = 0), " +
+        "(SELECT count(*) $visibleWaypoints), " +
+        "(SELECT count(*) $visibleWaypoints AND w.photo IS NOT NULL), " +
+        "(SELECT count(*) FROM waypoint_group WHERE NOT deleted AND trashed = 0)",
+      null,
+    ).use { c ->
+      c.moveToFirst()
+      SyncUploadScope(c.getInt(0), c.getInt(1), c.getInt(2), c.getInt(3))
+    }
+  }
+
   /**
    * Another account (or none) from now on: everything is new to the server, and pending deletions are moot.
    * 公开轨迹 go private: the next account publishes only what its owner chooses to.
@@ -641,9 +673,9 @@ class TrackDb(private val context: Context) : SQLiteOpenHelper(context, "tracks.
   fun resetSync() = atomically {
     wrote()
     for (t in listOf("track", "waypoint", "waypoint_group")) execSQL("DELETE FROM $t WHERE deleted")
-    execSQL("UPDATE track SET public = 0")
-    for (t in listOf("track", "waypoint", "waypoint_group")) execSQL("UPDATE $t SET synced = 0, dirty = $SYNC_ALL")
-    execSQL("UPDATE waypoint SET photo_id = NULL")
+    execSQL("UPDATE track SET public = 0, synced = 0, dirty = $SYNC_TRACK")
+    execSQL("UPDATE waypoint SET synced = 0, dirty = $SYNC_ALL, photo_id = NULL")
+    execSQL("UPDATE waypoint_group SET synced = 0, dirty = $SYNC_NAME")
   }
 
   /** Takes in a pulled track, keeping attributes changed here and not pushed yet; whether anything changed. */

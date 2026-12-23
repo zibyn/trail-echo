@@ -464,4 +464,15 @@
   <string name="external_link">外链</string>
   <string name="pretrip_all_pass">全过</string>
   <string name="osm_extract">徒步线路抽取脚本与标签规则</string>
+  <!-- 同步归属确认 (ticket 05) -->
+  <string name="sync_consent_needed">开启同步前需确认上传内容</string>
+  <string name="sync_consent_title">开启同步？</string>
+  <string name="sync_consent_target">目标账号：%s</string>
+  <string name="sync_consent_reason_legacy">本机有旧版本同步过的数据，仅凭旧手机号无法确认归属。</string>
+  <string name="sync_consent_reason_different">本机数据属于另一个账号。</string>
+  <string name="sync_consent_reason_deleted">本机数据来自已注销的账号。</string>
+  <string name="sync_consent_reason_unknown">无法确认本机已有数据的归属。</string>
+  <string name="sync_consent_scope">将上传本机 %1$d 条轨迹、%2$d 个标注（含 %3$d 张照片）和 %4$d 个标注组。</string>
+  <string name="sync_consent_public">本机标记为公开的轨迹不会自动公开。</string>
+  <string name="sync_consent_confirm">开启同步</string>
 </resources>

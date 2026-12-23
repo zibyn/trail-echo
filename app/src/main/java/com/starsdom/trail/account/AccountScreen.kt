@@ -53,6 +53,8 @@ import com.starsdom.trail.R
 import com.starsdom.trail.errorCode
 import com.starsdom.trail.map.Switch
 import com.starsdom.trail.track.ActionSheet
+import com.starsdom.trail.track.SyncConsentReason
+import com.starsdom.trail.track.SyncUploadScope
 import com.starsdom.trail.ui.BackTitle
 import com.starsdom.trail.ui.Button
 import com.starsdom.trail.ui.Icon
@@ -97,6 +99,8 @@ fun AccountScreen(
   inTeam: Boolean,
   onLogout: () -> Unit,
   sync: Boolean,
+  /** Sync is waiting for the user to confirm this account and the upload scope. */
+  syncNeedsConsent: Boolean,
   /** When 同步 last went through (HH:mm), if ever. */
   lastSync: String?,
   onSync: (Boolean) -> Unit,
@@ -133,6 +137,7 @@ fun AccountScreen(
       ValueRow(stringResource(R.string.nickname), nickname.orEmpty(), onClick = { editing = true })
       account.maskedPhone?.let { ValueRow(stringResource(R.string.phone), it) }
       Switch(stringResource(R.string.sync), sync) { onSync(!sync) }
+      if (syncNeedsConsent && !sync) Text(stringResource(R.string.sync_consent_needed), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
       if (sync && lastSync != null) Text(stringResource(R.string.last_sync, lastSync), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium)
       Switch(stringResource(R.string.photos_wifi_only), !mobilePhotos) { onMobilePhotos(!mobilePhotos) }
       // C6-43: 再点一次; the 后果 above it (R10).
@@ -154,6 +159,27 @@ fun AccountScreen(
       BackHandler { deleting = false }
       DeleteAccountSheet(deleteAccount, onDeleted, { deleting = false }, Modifier.align(Alignment.BottomCenter))
     }
+  }
+}
+
+/**
+ * Before sync may upload local data under a target account: say which account it is and what will go up, and let the
+ * user cancel without touching local data.
+ */
+@Composable
+fun SyncConsentSheet(account: Account, reason: SyncConsentReason, upload: SyncUploadScope, onConfirm: () -> Unit, onCancel: () -> Unit, modifier: Modifier) {
+  val target = listOfNotNull(account.nickname?.takeIf { it.isNotEmpty() }, account.maskedPhone).joinToString(" · ").ifEmpty { "#${account.id}" }
+  val why = when (reason) {
+    SyncConsentReason.LegacyPhone -> R.string.sync_consent_reason_legacy
+    SyncConsentReason.DifferentAccount -> R.string.sync_consent_reason_different
+    SyncConsentReason.DeletedAccount -> R.string.sync_consent_reason_deleted
+    SyncConsentReason.UnknownOwner -> R.string.sync_consent_reason_unknown
+  }
+  ActionSheet(stringResource(R.string.sync_consent_title), modifier, onCancel, stringResource(R.string.sync_consent_confirm), onConfirm = onConfirm) {
+    Text(stringResource(R.string.sync_consent_target, target), style = MaterialTheme.typography.bodyLarge)
+    Text(stringResource(why), Modifier.padding(top = Space.XS), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+    Text(stringResource(R.string.sync_consent_scope, upload.tracks, upload.waypoints, upload.photos, upload.groups), Modifier.padding(top = Space.XS), style = MaterialTheme.typography.bodyMedium)
+    Text(stringResource(R.string.sync_consent_public), Modifier.padding(top = Space.XXS), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
   }
 }
 
