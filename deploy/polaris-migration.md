@@ -1,0 +1,179 @@
+# 存量账号迁移（Polaris）
+
+`migrate-polaris` 把旧库中经人工核准的真实账号一次性绑定到 Polaris 的 `(issuer, sub)` 上，保留原数值 ID、资料和全部云数据。它只填 `users.polaris_issuer` / `users.polaris_sub` 两个可空列，不删除、不覆盖原资料，也不修改轨迹、标注、照片、队伍或旧 `sessions`。
+
+工具是独立命令（`server/cmd/migrate-polaris/`），不在线上 API 镜像里（`server/Dockerfile` 不复制 `cmd/`），也**不**把临时 M2M 凭据交给线上 API。只对合成数据和可丢弃实例演练；真实环境按 08 的切换顺序执行。
+
+## 必需参数（只经环境注入）
+
+| 变量 | 用于 | 说明 |
+|---|---|---|
+| `DATABASE_URL` | plan/apply/check | 山应旧库（02 迁移后的库，含可空身份列）。 |
+| `POLARIS_ISSUER` | plan/apply/check | 受信 Polaris issuer，必须与线上 API 的 `POLARIS_ISSUER` 一致；写入 `users.polaris_issuer`。 |
+| `TEST_LOGINS` | plan/apply/check | 历史测试号清单，格式与部署一致：`phone:code,...`（码只忽略，不输出）。若某环境历史上从未配过测试号，也必须显式设成空值 `TEST_LOGINS=`。**未设置**视为缺少材料。 |
+| `POLARIS_APPROVALS` | plan/apply/check | 独立核准的真实账号清单文件路径（见下）。 |
+| `POLARIS_MANAGEMENT_CLIENT_ID` | apply | 临时 M2M Application 的 client id。 |
+| `POLARIS_MANAGEMENT_CLIENT_SECRET` | apply | 同一 Application 的 secret。plan/check 不需要，也不会读取。 |
+
+管理端授权只通过环境注入，不能进命令行参数、仓库、镜像、APK 或线上 API 的 compose 环境。报告、日志和提交里只出现旧 ID、脱敏号码（如 `138****8000`）和统计，不出现明文号码、密钥或令牌；`migrate-polaris` 的错误输出也会把号码脱敏，不打印 Management API 响应正文。
+
+## 核准清单格式（固定）
+
+UTF-8 文本，首行固定为：
+
+```csv
+old_id,phone,sub
+```
+
+其后每行三列，无引号、无注释：
+
+- `old_id`：旧 `users.id`（正整数）。
+- `phone`：11 位大陆手机号（也接受 `+86…`）；apply 调 Polaris 前规范成 `+86…`。必须与旧库当时该 ID 的号码一致。
+- `sub`：可空。若该号码已在 Polaris 中（`POST /v1/management/users` 返回 `409`），**必须**在这里预先写明核准的 `sub`，且与 409 返回主体一致才允许绑定；否则按回收/归属风险隔离。尚未在 Polaris 的账号留空，由成功响应的 `sub` 建立绑定。
+
+示例只写占位符，不要把真实号码提交进仓库：
+
+```csv
+old_id,phone,sub
+1234,<11位手机号>,
+5678,<11位手机号>,<已核实Polaris主体>
+```
+
+重复的 `old_id`、相同号码的重复行或重复的非空 `sub` 一律不推断，记为 `duplicate` 问题。清单文件应由运营独立核对（不能按旧库号码直接生成），权限收紧（如 `0600`），不提交到 git。
+
+## 命令
+
+在 `server/` 下运行：
+
+```sh
+go run ./cmd/migrate-polaris plan
+go run ./cmd/migrate-polaris apply
+go run ./cmd/migrate-polaris check
+```
+
+输出是一个 JSON 报告到 stdout；错误只写 stderr（已脱敏）。退出码：
+
+- `0`：命令完成且通过（plan 完成盘点；apply 无冲突/可重试项；check `ok=true`）。
+- `1`：apply 有隔离冲突、可重试项或清单问题；或 check 未通过（`ok=false`，`loginGate="closed"`）。
+- `2`：配置、材料缺失或致命错误（未写入业务数据，未调用写接口）。
+
+### plan（默认只读）
+
+只读查询旧库与材料，不创建状态表、不改任何行，也**不调用** Management API。报告含 `total`、`counts`（`pending` 待核实、`bound` 已绑定、`test` 测试、`conflict` 冲突）、逐项 `items`（旧 ID、脱敏号码、分类、原因）和 `approvalIssues`。
+
+`TEST_LOGINS` 或 `POLARIS_APPROVALS` 缺失时 `materials` 标 `missing`，所有未绑定账号留在 `pending`（`materials_missing`），**不推断真实用户**；apply/check 则拒绝运行。测试号由历史 `TEST_LOGINS` 清单识别，不依赖旧库标记。
+
+### apply（幂等、可续跑）
+
+只在停写后的固定快照（命令开始时读取）上处理核准项：
+
+1. 先核对清单与旧库：旧 ID 存在、号码与核准一致、非测试号、未与现有绑定冲突。测试号只写入隔离记录，**绝不登记到 Polaris**。
+2. 规范号码为 `+86…`，用临时 M2M 的 `client_credentials` 令牌调 `POST /v1/management/users`，请求体**只**传 `{"identifier":"+86…"}`。
+3. 200 校验成功响应 `sub` 非空且与清单（若写）一致；409 仅当返回 `sub` 与清单核准 `sub` 一致才允许绑定；再对同一旧 ID 做条件更新：`WHERE id=$1 AND polaris_issuer IS NULL AND polaris_sub IS NULL AND phone=<快照号码>`。现有绑定绝不覆盖。
+4. 覆盖不到（并发绑定或号码变化）按冲突隔离，不改变原行。
+5. 成功绑定前先把远端 `sub` 记入状态表 `remote_confirmed`，再落本地绑定，最后记 `bound`。远端已建而本地未写入时，重跑直接复核并恢复这条绑定，不会新建第二份；无法确认的 409 只隔离、不误绑。
+
+报告字段：`totalApproved`、`added`（本次新增绑定）、`rebound`（改绑，恒为 0）、`alreadyBound`、`testIsolated`、`isolated`、`retryable`，以及逐项 `items` 和 `approvalIssues`。第二次运行同一清单时 `added` 与 `rebound` 均为 0。
+
+### check（放行闸门）
+
+只读核对旧库、状态表与材料，给出总数守恒（`conserved`）和逐项结论（`bound` / `test` / `unmapped` / `conflict` 与原因），退出 0 才算通过，`loginGate="open"`。以下任一情况退出非零、`loginGate="closed"`，**禁止开放新登录**：
+
+- 有效账号未映射（未核准或已核准未应用）；
+- 冲突未处置（隔离、可重试或状态不一致）；
+- 绑定重复（同一 issuer/sub 绑到多个旧 ID，或清单重复）；
+- 清单有未知旧 ID、重复或号码变化；
+- 材料缺失。
+
+明确隔离的测试号算已处置（`test`），不要求也不允许绑定到 Polaris；若测试号已被绑定则按冲突拒绝。
+
+## 失败状态与隔离记录
+
+隔离记录保存在旧库的 `polaris_migration_items` 表（仅 `apply` 创建）：
+
+```sql
+SELECT old_id, status, reason, phone_masked, polaris_sub, updated_at
+FROM polaris_migration_items ORDER BY old_id;
+```
+
+`status`：`bound`（已绑定）、`isolated`（隔离，需人工处置）、`retry`（可重试）、`creating`（已发起但结果未知）、`remote_confirmed`（远端已有主体、本地尚未写完，重跑自动恢复）。
+
+| `reason` | 含义 | 处置 |
+|---|---|---|
+| `test_account` | 历史 `TEST_LOGINS` 中的测试号 | 保持隔离，不导入 |
+| `test_account_bound` | 测试号却已有绑定 | 冲突，人工核查/回退 |
+| `missing_sub` | 409 响应缺 `sub`（原持有人已消失等） | 隔离；人工核实后在 Polaris 处理，不自动绑定 |
+| `recycle_risk` | 号码与核准不一致、409 主体不匹配或未核准主体、200 返回与核准不一致（含二次放号风险） | 隔离；核实现实归属，不要直接重试 |
+| `duplicate` | 主体已关联其他旧 ID、清单重复 | 隔离；解除重复后复核 |
+| `unprocessable` | Polaris 返回 422 | 隔离；检查 identifier/实例配置 |
+| `rejected` / `binding_exists` / `binding_conflict` | 其他 4xx 或本地已有绑定/条件更新失败 | 隔离；不覆盖现有绑定 |
+| `unknown_old_id` / `invalid_approval` | 清单指向不存在旧 ID 或格式不对 | 修正清单 |
+| `retryable` | 超时、断连、429、5xx、401/403 | 保留进度；恢复网络/凭据后直接重跑 `apply` |
+
+`plan` 与 `check` 还会把 `recycle_risk` 等映射到冲突/未映射分类；`approvalIssues` 列出清单自身的问题。
+
+## 恢复办法
+
+- **原始数据**：工具只填两个身份列；昵称、头像、轨迹、标注组、标注、照片、公开状态、队伍归属和旧 `phone` 都不动，隔离项原行也不动。全量回退用 `deploy/README.md` 的备份/恢复（切换前先 `scripts/backup-db.sh` 并试恢复）；媒体目录 `deploy/images/` 一并备份。
+- **解除工具写入的绑定**（仅在开放新登录前、按隔离记录人工执行）：
+
+```sql
+UPDATE users u SET polaris_issuer = NULL, polaris_sub = NULL
+FROM polaris_migration_items m
+WHERE u.id = m.old_id AND m.status = 'bound'
+  AND u.polaris_issuer = '<POLARIS_ISSUER>' AND u.polaris_sub = m.polaris_sub;
+UPDATE polaris_migration_items SET status = 'retry', reason = 'rolled_back', polaris_sub = ''
+WHERE status = 'bound';
+```
+
+  Polaris 侧已创建的用户不会由工具自动删除；需要时由管理员在 Polaris 管理端人工清理，先核对 `sub` 再操作。
+- **复核隔离项**：人工核对并更新核准清单后，删除该条隔离记录让 `apply` 重新评估（例如 `DELETE FROM polaris_migration_items WHERE old_id = <id> AND status = 'isolated';`），再跑 `apply` 与 `check`。`state_mismatch` 表示状态表与 `users` 不一致，先按备份/记录核对，不要强行改绑定。
+- 旧 `sessions` 表保持原样，供 08 在核对后统一撤销；本工具不读取、不签发、不重放旧令牌。
+
+## 临时 M2M 权限的创建与撤销（供 08）
+
+按 `../polaris/docs/management-api.md`：创建仅带 `users:write` 的自定义 Role 的临时 M2M Application，绑定到 Management API；不要用内置管理员或 `admin-roles:assign`。
+
+```sh
+# 1. 用管理员访问令牌创建 M2M Application（defaultApi 为 Management API），记下一次性回显的 clientId/secret
+curl -X POST "$ISSUER/v1/management/applications" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"m2m","settings":{"name":"一次性存量导入（用完即删）","defaultApi":"urn:polaris:management-api"}}'
+
+# 2. 在 Management API 上建只含 users:write 的角色（需要 applications:write 与 admin-roles:assign）
+curl -X PUT "$ISSUER/v1/management/apis/urn:polaris:management-api/roles/migration-import" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"一次性存量导入","permissions":["users:write"]}'
+
+# 3. 赋给临时 Application（roles 整体替换）
+curl -X PUT "$ISSUER/v1/management/applications/$CLIENT_ID/roles" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"roles":["migration-import"]}'
+```
+
+在迁移机只把 `POLARIS_MANAGEMENT_CLIENT_ID` / `POLARIS_MANAGEMENT_CLIENT_SECRET` 注入本次 `apply` 的环境。完成 `apply`、二次 `apply`（新增/改绑为 0）和 `check` 通过后，立即撤销（Polaris 实时鉴权，下一次请求即失效）：
+
+```sh
+# 收回临时 Application 的全部 Role
+curl -X PUT "$ISSUER/v1/management/applications/$CLIENT_ID/roles" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"roles":[]}'
+# 删除临时 Application（或至少轮换其 secret）
+curl -X DELETE "$ISSUER/v1/management/applications/$CLIENT_ID" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN"
+# 需要时同时删除专用角色
+curl -X DELETE "$ISSUER/v1/management/apis/urn:polaris:management-api/roles/migration-import" \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN"
+```
+
+随后从迁移机和配置中清除 client id/secret 与 `POLARIS_APPROVALS`（清单另行受控归档）。08 在核对完成、`check` 退出 0 后再开放新登录并设置 `MIN_CLIENT_VERSION`。
+
+## 03 验收演练顺序（合成数据）
+
+1. 备份并试恢复数据库与媒体；在隔离/一次性实例停写、冻结旧长连接。
+2. 准备历史 `TEST_LOGINS` 与独立核准清单（含测试号、未核准号、已绑定号、409 已存在主体、缺 sub、422、重复绑定等合成场景）。
+3. `plan`：确认零写入、零 Management API 调用，核对 `pending/bound/test/conflict` 与脱敏输出。
+4. `apply`：确认只传 `identifier`、号码为 `+86…`、测试号未登记 Polaris、冲突全部隔离、原业务数据未变。
+5. 模拟超时/429/断连和“远端已创建、本地未写入”后重跑 `apply`，确认续跑与恢复且不新建第二份。
+6. 再执行一次 `apply`，确认 `added=0`、`rebound=0`；执行 `check`，确认总数守恒、逐项结论正确且退出 0（`loginGate="open"`）。
+7. 引入冲突后确认 `check` 退出非零，旧数据仍可经原绑定/原始行恢复；撤销临时 M2M 权限并清除秘密。
