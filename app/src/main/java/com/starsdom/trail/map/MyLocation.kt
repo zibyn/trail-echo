@@ -120,14 +120,26 @@ fun FollowCamera(map: MapState, me: LocationState, follow: Follow, level: Boolea
       }
   }
   LaunchedEffect(follow) {
-    if (follow == Follow.Off) return@LaunchedEffect
+    // Also while not following (no live fix): a drag drops the saved choice, not just the visible mode.
     snapshotFlow { map.isCameraMoving && map.cameraMoveReason == CameraMoveReason.GESTURE }.first { it }
     onDragged()
   }
 }
 
-/** The last fix, unless older than 30 s (GPS lost): 标注 would store the wrong place, the 状态条 says 正在定位. */
-fun LocationState.freshFix() = lastLocation?.takeIf { lastLocationMeasurementMark?.elapsedNow()?.let { it < 30.seconds } == true }
+/**
+ * [fix] as the live position at [nowMs], or null: system location must be on, the fix measured at or after
+ * [reenabledAtMs] (when the switch was last turned back on; null: never off) and younger than 30 s.
+ * All times are milliseconds on the same clock.
+ */
+fun <T> liveFix(fix: T?, locationOn: Boolean, reenabledAtMs: Long?, measuredAtMs: Long?, nowMs: Long): T? =
+  fix?.takeIf {
+    locationOn && measuredAtMs != null && (reenabledAtMs == null || measuredAtMs >= reenabledAtMs) &&
+      nowMs - measuredAtMs < 30_000L
+  }
+
+/** The last fix if it is live at [nowMs] ([liveFix]): 标注 would store the wrong place, 状态条 says 正在定位. */
+fun LocationState.freshFix(locationOn: Boolean, reenabledAtMs: Long?, nowMs: Long) =
+  liveFix(lastLocation, locationOn, reenabledAtMs, lastLocation?.measuredAt?.toEpochMilliseconds(), nowMs)
 
 @Composable
 fun LocateButton(follow: Follow, onClick: () -> Unit, modifier: Modifier = Modifier) = MapIconButton(follow.icon, stringResource(follow.label), onClick, modifier)

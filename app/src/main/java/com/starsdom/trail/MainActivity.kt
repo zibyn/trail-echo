@@ -72,6 +72,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -159,6 +160,7 @@ import com.starsdom.trail.map.defaultWaypointName
 import com.starsdom.trail.map.fitCamera
 import com.starsdom.trail.map.freshFix
 import com.starsdom.trail.map.inView
+import com.starsdom.trail.map.liveFix
 import com.starsdom.trail.map.moveCamera
 import com.starsdom.trail.map.nearbyName
 import com.starsdom.trail.map.nearbyTracks
@@ -492,10 +494,17 @@ class MainActivity : ComponentActivity() {
   }
   /** System location on (状态条, ux-v2 §3.6). */
   private var locationOn by mutableStateOf(true)
+  /** Wall clock ms when system location was last turned back on; a fix measured before then isn't live. */
+  private var locationReenabledAt by mutableStateOf<Long?>(null)
   private val locationSwitch = object : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) = readLocationOn()
   }
-  private fun readLocationOn() { locationOn = LocationManagerCompat.isLocationEnabled(getSystemService(LocationManager::class.java)) }
+  private fun readLocationOn() {
+    val on = LocationManagerCompat.isLocationEnabled(getSystemService(LocationManager::class.java))
+    if (on && !locationOn) locationReenabledAt = System.currentTimeMillis()
+    if (!on) locationReenabledAt = null
+    locationOn = on
+  }
   private var nearbyTracks by mutableStateOf(listOf<NearbyTrack>())
   /** Where the 周边路网 is being looked up, a spinner there after 300 ms (§8.2 第 14 条). */
   private var nearbyAt by mutableStateOf<Position?>(null)
@@ -789,6 +798,7 @@ class MainActivity : ComponentActivity() {
       }
       // 周边路网's tracks aren't kept: its drawer can't come back.
       it.getBundle("drawers")?.let { saved -> drawers = decodeFromSavedState(Drawers.serializer(), saved).close(Drawer.Nearby) }
+      it.getLong("locationReenabledAt", -1L).takeIf { t -> t >= 0L }?.let { locationReenabledAt = it }
       // Kept so a photo picked after the activity was recreated still lands on its 标注.
       editName = it.getString("editName").orEmpty()
       editDescription = it.getString("editDescription").orEmpty()
@@ -936,13 +946,19 @@ class MainActivity : ComponentActivity() {
       val trackList = rememberLazyListState()
       val update by Updates.available.collectAsState()
       val me = rememberMyLocation()
+      // 04: one live position for the map, follow, 状态条 and 参考轨迹; off, re-enabling or stale means none.
+      val fix by remember(now, locationOn, locationReenabledAt) {
+        derivedStateOf { me.freshFix(locationOn, locationReenabledAt, System.currentTimeMillis()) }
+      }
       // 出发前检查 as the phone is now: read again on coming back (from a system dialog or settings) and as things change.
       // Only while something shows it: reading it isn't free. A new fix, package or loaded 参考轨迹 updates it in place.
       val preTripShown = Page.PreTrip in pages || Page.Settings in pages || detailTrack != null && detailTrack == referenceTrack
-      val mapFix = me.lastLocation?.position
-      val preTripHere = remember(mapFix, resumes, locationOn) {
+      val mapFix = fix?.position
+      val preTripHere = remember(mapFix, resumes, locationOn, locationReenabledAt) {
         mapFix?.let { TrackPoint(0, it.latitude, it.longitude, null) }
-          ?: currentFix()?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }
+          ?: currentFix()?.let { loc ->
+            liveFix(loc, locationOn, locationReenabledAt, loc.time, System.currentTimeMillis())?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }
+          }
       }
       val preTrip = remember(preTripShown, resumes, locationOn, filesVersion, trashedFiles, referenceTrack, referenceDetail, online, preTripHere) {
         if (preTripShown) preTrip(phoneState(preTripHere)) else PreTripResult(emptySet(), OfflineStatus.Unknown)
@@ -974,6 +990,8 @@ class MainActivity : ComponentActivity() {
       var follow by remember { mutableStateOf(Follow.Off) }
       // The compass was tapped while following: level the map on the way back onto me.
       var level by remember { mutableStateOf(false) }
+      // 04: without a live fix the button and camera aren't following; [follow] keeps the choice to resume on a new one.
+      val liveFollow = if (fix != null) follow else Follow.Off
       val state = rememberMapState(
         baseStyle = BaseStyle.Json(style),
         // §8.1: all of China until there's a fix.
@@ -1020,16 +1038,19 @@ class MainActivity : ComponentActivity() {
         }
         outlined?.takeIf { it.second in hints }?.let { (pkg) -> CasedLine("package-outline", remember(pkg) { packageOutline(pkg) }, MaterialTheme.colorScheme.primary, OVERLAY_WIDTH) }
         // §3.2: not recording, with a 参考轨迹, a poor fix greys the dot with the bar's numbers (same fix as the bar).
-        val greyDot = recording == null && referenceTrack != null && me.freshFix()?.let { poorFix(it.horizontalAccuracy?.inMeters) } == true
-        val meColor = if (greyDot) MaterialTheme.colorScheme.onSurfaceVariant else semantic.me
-        LocationIndicatorLayer(
-          id = "me", locationState = me,
-          topImage = image(remember(meColor, stroke) { MeDotPainter(meColor, stroke) }, DpSize(22.dp, 22.dp)),
-          bearingImage = image(if (me.lastHeading == null) NoPainter else remember(meColor) { MeBeamPainter(meColor) }, DpSize(96.dp, 96.dp)),
-          // Its accuracy: with only 大致位置, all there is (§8.1).
-          accuracyRadiusColor = meColor.copy(alpha = 0.15f),
-          accuracyRadiusBorderColor = meColor.copy(alpha = 0.4f),
-        )
+        // 04: off, stale or before a new fix after re-enabling, no blue dot or beam at all.
+        fix?.let { live ->
+          val greyDot = recording == null && referenceTrack != null && poorFix(live.horizontalAccuracy?.inMeters)
+          val meColor = if (greyDot) MaterialTheme.colorScheme.onSurfaceVariant else semantic.me
+          LocationIndicatorLayer(
+            id = "me", locationState = me,
+            topImage = image(remember(meColor, stroke) { MeDotPainter(meColor, stroke) }, DpSize(22.dp, 22.dp)),
+            bearingImage = image(if (me.lastHeading == null) NoPainter else remember(meColor) { MeBeamPainter(meColor) }, DpSize(96.dp, 96.dp)),
+            // Its accuracy: with only 大致位置, all there is (§8.1).
+            accuracyRadiusColor = meColor.copy(alpha = 0.15f),
+            accuracyRadiusBorderColor = meColor.copy(alpha = 0.4f),
+          )
+        }
         // 标注 over 我的位置, so one just made shows (#144); not over 「起」「终」.
         // 标注 as a symbol layer: MapLibre's collision placement thins them out as you zoom out, and they
         // don't swallow map gestures the way per-标注 composables did.
@@ -1066,18 +1087,18 @@ class MainActivity : ComponentActivity() {
       var locatePending by remember { mutableStateOf(false) }
       LaunchedEffect(locatePending) {
         if (!locatePending) return@LaunchedEffect
-        snapshotFlow { me.lastLocation }.filterNotNull().first()
+        snapshotFlow { me.freshFix(locationOn, locationReenabledAt, System.currentTimeMillis()) }.filterNotNull().first()
         follow = Follow.On
         locatePending = false
       }
-      FollowCamera(state, me, follow, level, onLevelled = { level = false }, onDragged = { follow = Follow.Off })
+      FollowCamera(state, me, liveFollow, level, onLevelled = { level = false }, onDragged = { follow = Follow.Off })
       // Location switched back on: the provider gave up while it was off.
       LaunchedEffect(Unit) { snapshotFlow { locationOn }.drop(1).collect { if (it) me.retry() } }
       LaunchedEffect(state) {
         // §3.5: fly to where I am once there's a fix, unless the camera has moved meanwhile (a drag, a search, 轨迹详情).
         state.awaitViewport() // a move before the map is attached is lost
         val start = state.cameraPosition.target
-        val at = snapshotFlow { me.lastLocation?.position }.filterNotNull().first()
+        val at = snapshotFlow { me.freshFix(locationOn, locationReenabledAt, System.currentTimeMillis())?.position }.filterNotNull().first()
         if (state.cameraPosition.target == start) state.moveCamera(this@MainActivity, state.cameraPosition.copy(target = at, zoom = 12.0), Motion.FOCUS)
       }
       LaunchedEffect(state) { snapshotFlow { (state.cameraPosition.zoom * 4).roundToInt() / 4.0 }.collect { markZoom = it } }
@@ -1166,7 +1187,7 @@ class MainActivity : ComponentActivity() {
         }
       }
       // Where 搜索 counts distances from (§8.2 第 1 条): me, else the map's centre.
-      fun searchFrom() = (me.freshFix()?.position ?: state.cameraPosition.target).let { it.latitude to it.longitude }
+      fun searchFrom() = (fix?.position ?: state.cameraPosition.target).let { it.latitude to it.longitude }
       LaunchedEffect(searchQuery, searchTries) {
         val q = searchQuery.trim()
         searchNote = null
@@ -1280,12 +1301,10 @@ class MainActivity : ComponentActivity() {
           drawers = drawers.close(Drawer.Reference); endStartPick()
         }
       }
-      // Re-read every 30 s ([now]), so a fix going stale shows as none.
-      val fix = remember(now, me.lastLocation) { me.freshFix() }
       val referenceAt = referenceWalked?.let { w -> fix?.let { f -> remember(f, w) { alongTrack(f.position.latitude, f.position.longitude, w) } } }
       val offTrack by RecordingService.offTrack.collectAsState()
-      // ux-v3 §5.3: the 窄条's 参考 and recording; 偏离 only counts while recording.
-      val reference = referenceStats?.let { Reference(it.distanceM, referenceAt, it.profile, offTrack && recording != null) }
+      // ux-v3 §5.3: the 窄条's 参考 and recording; 偏离 only counts while recording with a live fix.
+      val reference = referenceStats?.let { Reference(it.distanceM, referenceAt, it.profile, offTrack && recording != null && fix != null) }
       val since by RecordingService.since.collectAsState()
       val pausedAt by RecordingService.pausedAt.collectAsState()
       val recordingNow = recorded?.let { (stats, last) -> RecordingNow(stats, last, since, pausedAt) }
@@ -1361,7 +1380,7 @@ class MainActivity : ComponentActivity() {
                             chatPin = null
                             // 我的位置 takes a tap out of a team (§5.4): 分享坐标 / 标注这里. In a team, the 对话's 📍 位置 does it.
                             val tapped = e.position
-                            val mine = me.lastLocation?.position
+                            val mine = fix?.position
                             if (measureFrom == null && tapped != null && mine != null && team?.ended != false &&
                               FloatArray(1).also { Location.distanceBetween(tapped.latitude, tapped.longitude, mine.latitude, mine.longitude, it) }[0] <= tapRadiusM(tapped.latitude, state.cameraPosition.zoom)) {
                               drawers = drawers.open(Drawer.Me)
@@ -1440,7 +1459,7 @@ class MainActivity : ComponentActivity() {
                   }
                   fun openLayers() { drawers = if (layers) drawers.close(Drawer.Layers) else drawers.open(Drawer.Layers) }
                   fun locate() {
-                    if (me.lastLocation != null) follow = follow.next
+                    if (fix != null) follow = follow.next
                     else {
                       // No fix yet: the button stays; 「正在定位」 comes with the 状态条.
                       if (me.permission !is LocationPermission.Granted) askLocation()
@@ -1467,7 +1486,7 @@ class MainActivity : ComponentActivity() {
                   LaunchedEffect(waypointWait) {
                     val since = waypointWait ?: return@LaunchedEffect
                     while (true) {
-                      val at = me.freshFix()
+                      val at = me.freshFix(locationOn, locationReenabledAt, System.currentTimeMillis())
                       // A fix that doesn't say how good it is doesn't pass.
                       when (waypointStep(at?.let { it.horizontalAccuracy?.inMeters ?: Double.POSITIVE_INFINITY }, System.currentTimeMillis() - since)) {
                         WaypointStep.Save -> at?.let(::saveWaypointHere)
@@ -1487,7 +1506,7 @@ class MainActivity : ComponentActivity() {
                   val compass: @Composable (Modifier) -> Unit = { modifier ->
                     val camera = state.cameraPosition
                     if (camera.tilt != 0.0 || camera.bearing != 0.0) Compass(
-                      onClick = { if (follow == Follow.Off) moveTo(camera.copy(bearing = 0.0, tilt = 0.0), Motion.CAMERA) else { follow = Follow.On; level = true } },
+                      onClick = { if (liveFollow == Follow.Off) moveTo(camera.copy(bearing = 0.0, tilt = 0.0), Motion.CAMERA) else { follow = Follow.On; level = true } },
                       modifier = modifier,
                     )
                   }
@@ -1559,7 +1578,7 @@ class MainActivity : ComponentActivity() {
                           MapIconButton(R.drawable.remove_wght500_24px, stringResource(R.string.zoom_out), { zoom(-1.0) })
                         }
                         MarkKey(waypointWait != null, ::mark)
-                        LocateButton(follow, onClick = ::locate)
+                        LocateButton(liveFollow, onClick = ::locate)
                       }
                       Spacer(Modifier.height(HintStrip))
                       val motion = MaterialTheme.motionScheme
@@ -1635,7 +1654,7 @@ class MainActivity : ComponentActivity() {
                       stringResource(R.string.me), null,
                       listOf(
                         stringResource(R.string.mark) to { drawers = drawers.close(Drawer.Me); mark() },
-                        stringResource(R.string.share_coordinate) to { drawers = drawers.close(Drawer.Me); currentFix()?.let { shareCoordinate(it.latitude, it.longitude) } },
+                        stringResource(R.string.share_coordinate) to { drawers = drawers.close(Drawer.Me); fix?.position?.let { shareCoordinate(it.latitude, it.longitude) } },
                       ),
                       Modifier.align(Alignment.BottomCenter),
                     )
@@ -1855,7 +1874,7 @@ class MainActivity : ComponentActivity() {
                               onReversed = { r -> saveTrackStart(id, detailStart.copy(reversed = r)) },
                               color = if (id == referenceTrack) semantic.reference else overlays[id]?.let { semantic.overlay(it) } ?: MaterialTheme.colorScheme.onSurfaceVariant,
                               here = detailAt,
-                              onHere = { if (me.lastLocation != null) follow = Follow.On },
+                              onHere = { if (fix != null) follow = Follow.On },
                               reference = id == referenceTrack,
                               overlaid = id in overlays,
                               corridor = corridor(pkg, dataVersion, downloadPercent.takeIf { downloadRequest in requests }, tooLarge),
@@ -3053,6 +3072,7 @@ class MainActivity : ComponentActivity() {
     outState.putBoolean("startAfterGrant", startAfterGrant)
     outState.putLong("resumeAfterGrant", resumeAfterGrant ?: 0L)
     outState.putLong("unfinishedTrack", unfinishedTrack ?: 0L)
+    outState.putLong("locationReenabledAt", locationReenabledAt ?: -1L)
     outState.putBundle("drawers", encodeToSavedState(Drawers.serializer(), drawers))
     outState.putString("editName", editName)
     outState.putString("editDescription", editDescription)

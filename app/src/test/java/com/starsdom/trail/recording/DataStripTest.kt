@@ -65,6 +65,21 @@ class DataStripTest {
     assertFalse(s.dim)
   }
 
+  // 04: turning location off withdraws the live fix, so reference numbers that depend on it read 「—」 even if a
+  // stale projection was passed in; the recording's time goes on.
+  @Test fun noLiveFixDashesReferenceEvenWithAStaleAlongTrack() {
+    val s = strip(walked, null, ref(AlongTrack(listOf(6_000.0), 5.0)), fixAccuracyM = null)!!
+    assertEquals(listOf("—", "—", "1:05:32"), s.cells.map { it.value })
+  }
+
+  // 04: the expanded panel agrees with the strip: no live fix dashes the reference figures, walked totals stay.
+  @Test fun noLiveFixDashesPanelReferenceAndKeepsWalkedTotals() {
+    val cells = panel(walked, altitudeM = 1820.4, battery = 85, ref = ref(AlongTrack(listOf(6_000.0), 5.0)), fixAvailable = false)
+    assertEquals(listOf("3.2 km", "1:05:32", "↑320 m"), cells.take(3).map { it.value })
+    assertEquals(listOf(R.string.cell_along, R.string.cell_left, R.string.cell_left_ascent), cells.takeLast(3).map { it.label })
+    assertEquals(listOf("—", "—", "—"), cells.takeLast(3).map { it.value })
+  }
+
   @Test fun poorFixDims() {
     assertTrue(strip(walked, null, null, fixAccuracyM = POOR_FIX_M + 1)!!.dim)
   }

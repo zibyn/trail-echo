@@ -157,22 +157,26 @@ private fun walkedCells(stats: TrackStats, pausedMs: Long?) = listOf(
  */
 fun strip(recording: TrackStats?, pausedMs: Long?, ref: Reference?, fixAccuracyM: Double?): Strip? {
   val dim = pausedMs != null || fixAccuracyM != null && poorFix(fixAccuracyM)
-  if (recording == null) return ref?.let { Strip(referenceCells(it, recording = false), dim = dim, closable = true) }
+  // 04: without a live fix, anything projected from a stale one reads 「—」 (the same rule in panel and DrawerTop).
+  val shownRef = if (fixAccuracyM == null) ref?.copy(at = null) else ref
+  if (recording == null) return shownRef?.let { Strip(referenceCells(it, recording = false), dim = dim, closable = true) }
   val walked = walkedCells(recording, pausedMs)
-  if (ref == null) return Strip(walked, dim = dim)
-  val (_, left, leftAscent) = referenceCells(ref, recording = true)
+  if (shownRef == null) return Strip(walked, dim = dim)
+  val (_, left, leftAscent) = referenceCells(shownRef, recording = true)
   // §8.3 第 11 条: 偏离 takes 剩余's place, the whole strip in the warning colour.
-  val off = ref.offTrack && pausedMs == null
-  val offCell = ref.at?.let { heightCell(R.string.cell_off, "", it.offM) } ?: Cell(R.string.cell_off, DASH)
+  val off = shownRef.offTrack && pausedMs == null
+  val offCell = shownRef.at?.let { heightCell(R.string.cell_off, "", it.offM) } ?: Cell(R.string.cell_off, DASH)
   return Strip(listOf(if (off) offCell else left, leftAscent, walked[1]), alert = off, dim = dim)
 }
 
 /**
  * The 上拉面板 (three columns): the recording's nine, then with a 参考轨迹 its 沿轨 / 剩余 / 剩余爬升. [altitudeM]
  * from the last recorded point, as 爬升 and 最高海拔 are (#139). Under 100 m a pace or speed would be noise.
+ * Without a live fix ([fixAvailable] false, 04) the reference figures are 「—」.
  */
-fun panel(recording: TrackStats, altitudeM: Double?, battery: Int?, ref: Reference?): List<Cell> {
+fun panel(recording: TrackStats, altitudeM: Double?, battery: Int?, ref: Reference?, fixAvailable: Boolean = true): List<Cell> {
   val moved = recording.distanceM >= 100 && recording.durationMs > 0
+  val shownRef = if (fixAvailable) ref else ref?.copy(at = null)
   return walkedCells(recording, null) + listOf(
     heightCell(R.string.cell_descent, "↓", recording.descentM),
     altitudeM?.let { heightCell(R.string.cell_altitude, "", it) } ?: Cell(R.string.cell_altitude, DASH),
@@ -180,7 +184,7 @@ fun panel(recording: TrackStats, altitudeM: Double?, battery: Int?, ref: Referen
     Cell(R.string.cell_pace, if (moved) paceValue(recording.durationMs, recording.distanceM) else DASH),
     Cell(R.string.cell_speed, if (moved) speedValue(recording.durationMs, recording.distanceM) else DASH),
     Cell(R.string.cell_battery, battery?.let { "$it%" } ?: DASH, warn = battery != null && battery <= 20),
-  ) + ref?.let { referenceCells(it, recording = true) }.orEmpty()
+  ) + shownRef?.let { referenceCells(it, recording = true) }.orEmpty()
 }
 
 /**
@@ -295,7 +299,7 @@ fun DataStrip(
     StripSurface(s.alert, shape, modifier) {
       Column {
         if (open && stats != null) Panel(
-          panel(stats, altitudeM, battery, ref), s.dim, ref != null, onStopReference,
+          panel(stats, altitudeM, battery, ref, fixAccuracyM != null), s.dim, ref != null, onStopReference,
           Modifier.weight(1f, fill = false).nestedScroll(panelScroll),
         )
         Row(
