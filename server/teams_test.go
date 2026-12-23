@@ -221,8 +221,7 @@ func teamHandler(t *testing.T) http.Handler {
 
 // teamServer is teamHandler and the teams behind it.
 func teamServer(t *testing.T) (http.Handler, *teams) {
-	sms := &aliyunSMS{endpoint: (&fakeAliyun{}).serve(t).URL, keyID: "ID", secret: "S", signName: "x", template: "1", client: http.DefaultClient}
-	mem := &memUsers{sessions: map[string]int64{}}
+	mem := newMemUsers()
 	var users userStore = mem
 	var store teamStore = &memTeams{names: mem.nickname, avatars: mem.avatar}
 	if url := os.Getenv("TEST_DATABASE_URL"); url != "" {
@@ -237,7 +236,7 @@ func teamServer(t *testing.T) (http.Handler, *teams) {
 		users, store = pgUsers{db}, pgTeams{db}
 	}
 	tm := newTeams(store, t.TempDir())
-	return withMiddleware(routes(1, okDB, nil, nil, nil, nil, newAccounts(sms, users), tm, nil), 1), tm
+	return withMiddleware(routes(1, okDB, nil, nil, nil, nil, newAccounts(testPolarisAuth(t), users), tm, nil), 1), tm
 }
 
 func do(h http.Handler, method, path, token, body string) *httptest.ResponseRecorder {

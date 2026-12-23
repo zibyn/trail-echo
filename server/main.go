@@ -72,12 +72,11 @@ func main() {
 	wx := newWeather(qw, "https://api.open-meteo.com", "https://ensemble-api.open-meteo.com", &http.Client{Timeout: 10 * time.Second}, deviceCallsPerDay)
 	// ponytail: the public Photon instance (fair use only, issue #18); PHOTON_URL points at a self-hosted one later.
 	srch := &search{photon: env("PHOTON_URL", "https://photon.komoot.io"), tianditu: "https://api.tianditu.gov.cn", key: tdt.key, client: &http.Client{Timeout: 10 * time.Second}}
-	sms := &aliyunSMS{endpoint: "https://dypnsapi.aliyuncs.com", keyID: os.Getenv("SMS_ACCESS_KEY_ID"), secret: os.Getenv("SMS_ACCESS_KEY_SECRET"),
-		signName: os.Getenv("SMS_SIGN_NAME"), template: os.Getenv("SMS_TEMPLATE_CODE"), client: &http.Client{Timeout: 10 * time.Second}}
-	acct := newAccounts(sms, pgUsers{db})
-	if acct.testLogins = parseTestLogins(os.Getenv("TEST_LOGINS")); len(acct.testLogins) > 0 {
-		log.Printf("TEST_LOGINS: %d test numbers log in with a fixed code; never set this on a public server", len(acct.testLogins))
+	auth, err := newPolarisAuth(os.Getenv("POLARIS_ISSUER"), os.Getenv("POLARIS_AUDIENCE"), os.Getenv("POLARIS_CLIENT_ID"))
+	if err != nil {
+		log.Fatalf("polaris: %v", err)
 	}
+	acct := newAccounts(auth, pgUsers{db})
 	// 队伍对话's photos on local disk (§3.2), backed up with the database (deploy/README.md).
 	images := env("IMAGES_DIR", "images")
 	if err := os.MkdirAll(images, 0o755); err != nil {
@@ -137,10 +136,11 @@ func routes(minClient int, postgis func(context.Context) (string, error), off *o
 		},
 	})
 	var users userStore // nil only in tests that hit no bearerAuth route
+	var auth *polarisAuth
 	if acct != nil {
-		users = acct.users
+		users, auth = acct.users, acct.auth
 	}
-	api.HandlerWithOptions(strict, api.StdHTTPServerOptions{BaseURL: "/v1", BaseRouter: mux, ErrorHandlerFunc: invalid, Middlewares: []api.MiddlewareFunc{bearer(users)}})
+	api.HandlerWithOptions(strict, api.StdHTTPServerOptions{BaseURL: "/v1", BaseRouter: mux, ErrorHandlerFunc: invalid, Middlewares: []api.MiddlewareFunc{bearer(users, auth)}})
 	return mux
 }
 

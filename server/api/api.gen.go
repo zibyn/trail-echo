@@ -518,7 +518,6 @@ type Me struct {
 
 	// Nickname what teammates see, in every team (spec ux-v3 §8.4 第 5 条); a new account gets a default such as 岩羊27
 	Nickname string `json:"nickname"`
-	Phone    string `json:"phone"`
 }
 
 // Member defines model for Member.
@@ -1119,6 +1118,12 @@ type GetMeParams struct {
 	XClientVersion *ClientVersion `json:"X-Client-Version,omitempty"`
 }
 
+// PostMeParams defines parameters for PostMe.
+type PostMeParams struct {
+	XDeviceId      *DeviceId      `json:"X-Device-Id,omitempty"`
+	XClientVersion *ClientVersion `json:"X-Client-Version,omitempty"`
+}
+
 // DeleteMeAvatarParams defines parameters for DeleteMeAvatar.
 type DeleteMeAvatarParams struct {
 	XDeviceId      *DeviceId      `json:"X-Device-Id,omitempty"`
@@ -1372,13 +1377,13 @@ type PutTeamTrackJSONRequestBody = TeamTrackRequest
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
-	// PostAuthCode Text a login code to a +86 number (spec §2.12, 阿里云号码认证 · 短信认证)
+	// PostAuthCode Disabled; Polaris is the only login path (was a +86 SMS code request)
 	// (POST /auth/code)
 	PostAuthCode(w http.ResponseWriter, r *http.Request, params PostAuthCodeParams)
-	// PostAuthLogin Log in (signing up on first use) with the texted code
+	// PostAuthLogin Disabled; Polaris is the only login path (was code login)
 	// (POST /auth/login)
 	PostAuthLogin(w http.ResponseWriter, r *http.Request, params PostAuthLoginParams)
-	// PostAuthLogout End this token's session; the app keeps its local data (spec §2.12)
+	// PostAuthLogout Disabled; Polaris is the only login path (was Trail Echo token logout)
 	// (POST /auth/logout)
 	PostAuthLogout(w http.ResponseWriter, r *http.Request, params PostAuthLogoutParams)
 	// GetAvatar A 头像, to any logged-in caller
@@ -1393,9 +1398,12 @@ type ServerInterface interface {
 	// DeleteMe 注销账号 (spec §2.12)
 	// (DELETE /me)
 	DeleteMe(w http.ResponseWriter, r *http.Request, params DeleteMeParams)
-	// GetMe The logged-in account
+	// GetMe The caller's Trail Echo account (read-only)
 	// (GET /me)
 	GetMe(w http.ResponseWriter, r *http.Request, params GetMeParams)
+	// PostMe Open or fetch the caller's Trail Echo account (idempotent provisioning)
+	// (POST /me)
+	PostMe(w http.ResponseWriter, r *http.Request, params PostMeParams)
 	// DeleteMeAvatar 不用头像
 	// (DELETE /me/avatar)
 	DeleteMeAvatar(w http.ResponseWriter, r *http.Request, params DeleteMeAvatarParams)
@@ -1958,6 +1966,72 @@ func (siw *ServerInterfaceWrapper) GetMe(w http.ResponseWriter, r *http.Request)
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.GetMe(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostMe operation middleware
+func (siw *ServerInterfaceWrapper) PostMe(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	ctx := r.Context()
+
+	ctx = context.WithValue(ctx, BearerAuthScopes, []string{})
+
+	r = r.WithContext(ctx)
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params PostMeParams
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "X-Device-Id" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Device-Id")]; found {
+		var XDeviceId DeviceId
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Device-Id", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Device-Id", valueList[0], &XDeviceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Device-Id", Err: err})
+			return
+		}
+
+		params.XDeviceId = &XDeviceId
+
+	}
+
+	// ------------- Optional header parameter "X-Client-Version" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Client-Version")]; found {
+		var XClientVersion ClientVersion
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Client-Version", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Client-Version", valueList[0], &XClientVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Client-Version", Err: err})
+			return
+		}
+
+		params.XClientVersion = &XClientVersion
+
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostMe(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -4515,6 +4589,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/auth/logout", wrapper.PostAuthLogout)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/me", wrapper.DeleteMe)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/me", wrapper.GetMe)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/me", wrapper.PostMe)
 	m.HandleFunc(http.MethodPut+" "+options.BaseURL+"/me/nickname", wrapper.PutMeNickname)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/me/avatar", wrapper.DeleteMeAvatar)
 	m.HandleFunc(http.MethodPut+" "+options.BaseURL+"/me/avatar", wrapper.PutMeAvatar)
@@ -4583,6 +4658,20 @@ func (response PostAuthCode400JSONResponse) VisitPostAuthCodeResponse(w http.Res
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostAuthCode401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response PostAuthCode401JSONResponse) VisitPostAuthCodeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -4676,6 +4765,20 @@ func (response PostAuthLogin400JSONResponse) VisitPostAuthLoginResponse(w http.R
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostAuthLogin401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response PostAuthLogin401JSONResponse) VisitPostAuthLoginResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -4794,6 +4897,20 @@ func (response PostAuthLogout500JSONResponse) VisitPostAuthLogoutResponse(w http
 	return err
 }
 
+type PostAuthLogout503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostAuthLogout503JSONResponse) VisitPostAuthLogoutResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetAvatarRequestObject struct {
 	Avatar string `json:"avatar"`
 	Params GetAvatarParams
@@ -4883,6 +5000,20 @@ func (response GetAvatar500JSONResponse) VisitGetAvatarResponse(w http.ResponseW
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetAvatar503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response GetAvatar503JSONResponse) VisitGetAvatarResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -5027,6 +5158,20 @@ func (response DeleteMe500JSONResponse) VisitDeleteMeResponse(w http.ResponseWri
 	return err
 }
 
+type DeleteMe503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response DeleteMe503JSONResponse) VisitDeleteMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetMeRequestObject struct {
 	Params GetMeParams
 }
@@ -5091,6 +5236,98 @@ func (response GetMe500JSONResponse) VisitGetMeResponse(w http.ResponseWriter) e
 	return err
 }
 
+type GetMe503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response GetMe503JSONResponse) VisitGetMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostMeRequestObject struct {
+	Params PostMeParams
+}
+
+type PostMeResponseObject interface {
+	VisitPostMeResponse(w http.ResponseWriter) error
+}
+
+type PostMe200JSONResponse Me
+
+func (response PostMe200JSONResponse) VisitPostMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostMe401JSONResponse struct{ UnauthorizedJSONResponse }
+
+func (response PostMe401JSONResponse) VisitPostMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostMe426JSONResponse struct{ ClientOutdatedJSONResponse }
+
+func (response PostMe426JSONResponse) VisitPostMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(426)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostMe500JSONResponse struct{ InternalJSONResponse }
+
+func (response PostMe500JSONResponse) VisitPostMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostMe503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostMe503JSONResponse) VisitPostMeResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type DeleteMeAvatarRequestObject struct {
 	Params DeleteMeAvatarParams
 }
@@ -5151,6 +5388,20 @@ func (response DeleteMeAvatar500JSONResponse) VisitDeleteMeAvatarResponse(w http
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type DeleteMeAvatar503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response DeleteMeAvatar503JSONResponse) VisitDeleteMeAvatarResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -5234,6 +5485,20 @@ func (response PutMeAvatar500JSONResponse) VisitPutMeAvatarResponse(w http.Respo
 	return err
 }
 
+type PutMeAvatar503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PutMeAvatar503JSONResponse) VisitPutMeAvatarResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type PutMeNicknameRequestObject struct {
 	Params PutMeNicknameParams
 	Body   *PutMeNicknameJSONRequestBody
@@ -5309,6 +5574,20 @@ func (response PutMeNickname500JSONResponse) VisitPutMeNicknameResponse(w http.R
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PutMeNickname503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PutMeNickname503JSONResponse) VisitPutMeNicknameResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -5662,6 +5941,20 @@ func (response GetSync500JSONResponse) VisitGetSyncResponse(w http.ResponseWrite
 	return err
 }
 
+type GetSync503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response GetSync503JSONResponse) VisitGetSyncResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type PostSyncRequestObject struct {
 	Params PostSyncParams
 	Body   *PostSyncJSONRequestBody
@@ -5731,6 +6024,20 @@ func (response PostSync500JSONResponse) VisitPostSyncResponse(w http.ResponseWri
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostSync503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostSync503JSONResponse) VisitPostSyncResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -5828,6 +6135,20 @@ func (response PostSyncPhoto500JSONResponse) VisitPostSyncPhotoResponse(w http.R
 	return err
 }
 
+type PostSyncPhoto503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostSyncPhoto503JSONResponse) VisitPostSyncPhotoResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetSyncPhotoRequestObject struct {
 	Photo  string `json:"photo"`
 	Params GetSyncPhotoParams
@@ -5913,6 +6234,20 @@ func (response GetSyncPhoto500JSONResponse) VisitGetSyncPhotoResponse(w http.Res
 	return err
 }
 
+type GetSyncPhoto503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response GetSyncPhoto503JSONResponse) VisitGetSyncPhotoResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type PostTeamRequestObject struct {
 	Params PostTeamParams
 	Body   *PostTeamJSONRequestBody
@@ -5988,6 +6323,20 @@ func (response PostTeam500JSONResponse) VisitPostTeamResponse(w http.ResponseWri
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostTeam503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostTeam503JSONResponse) VisitPostTeamResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -6080,6 +6429,20 @@ func (response GetTeamCard500JSONResponse) VisitGetTeamCardResponse(w http.Respo
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetTeamCard503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response GetTeamCard503JSONResponse) VisitGetTeamCardResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -6177,6 +6540,20 @@ func (response PostTeamJoin500JSONResponse) VisitPostTeamJoinResponse(w http.Res
 	return err
 }
 
+type PostTeamJoin503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostTeamJoin503JSONResponse) VisitPostTeamJoinResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetTeamRequestObject struct {
 	Id     TeamId `json:"id"`
 	Params GetTeamParams
@@ -6252,6 +6629,20 @@ func (response GetTeam500JSONResponse) VisitGetTeamResponse(w http.ResponseWrite
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetTeam503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response GetTeam503JSONResponse) VisitGetTeamResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -6339,6 +6730,20 @@ func (response PostTeamEnd500JSONResponse) VisitPostTeamEndResponse(w http.Respo
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostTeamEnd503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostTeamEnd503JSONResponse) VisitPostTeamEndResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -6437,6 +6842,20 @@ func (response PostTeamImage500JSONResponse) VisitPostTeamImageResponse(w http.R
 	return err
 }
 
+type PostTeamImage503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostTeamImage503JSONResponse) VisitPostTeamImageResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetTeamImageRequestObject struct {
 	Id     TeamId `json:"id"`
 	Image  string `json:"image"`
@@ -6531,6 +6950,20 @@ func (response GetTeamImage500JSONResponse) VisitGetTeamImageResponse(w http.Res
 	return err
 }
 
+type GetTeamImage503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response GetTeamImage503JSONResponse) VisitGetTeamImageResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type PostTeamLeaveRequestObject struct {
 	Id     TeamId `json:"id"`
 	Params PostTeamLeaveParams
@@ -6604,6 +7037,20 @@ func (response PostTeamLeave500JSONResponse) VisitPostTeamLeaveResponse(w http.R
 	return err
 }
 
+type PostTeamLeave503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostTeamLeave503JSONResponse) VisitPostTeamLeaveResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetTeamLiveRequestObject struct {
 	Id     TeamId `json:"id"`
 	Params GetTeamLiveParams
@@ -6673,6 +7120,20 @@ func (response GetTeamLive500JSONResponse) VisitGetTeamLiveResponse(w http.Respo
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetTeamLive503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response GetTeamLive503JSONResponse) VisitGetTeamLiveResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -6767,6 +7228,20 @@ func (response PostTeamMessage500JSONResponse) VisitPostTeamMessageResponse(w ht
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PostTeamMessage503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostTeamMessage503JSONResponse) VisitPostTeamMessageResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -6873,6 +7348,20 @@ func (response PostTeamPositions500JSONResponse) VisitPostTeamPositionsResponse(
 	return err
 }
 
+type PostTeamPositions503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PostTeamPositions503JSONResponse) VisitPostTeamPositionsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type PutTeamSharingRequestObject struct {
 	Id     TeamId `json:"id"`
 	Params PutTeamSharingParams
@@ -6975,6 +7464,20 @@ func (response PutTeamSharing500JSONResponse) VisitPutTeamSharingResponse(w http
 	return err
 }
 
+type PutTeamSharing503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PutTeamSharing503JSONResponse) VisitPutTeamSharingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type DeleteTeamTrackRequestObject struct {
 	Id     TeamId `json:"id"`
 	Params DeleteTeamTrackParams
@@ -7062,6 +7565,20 @@ func (response DeleteTeamTrack500JSONResponse) VisitDeleteTeamTrackResponse(w ht
 	return err
 }
 
+type DeleteTeamTrack503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response DeleteTeamTrack503JSONResponse) VisitDeleteTeamTrackResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetTeamTrackRequestObject struct {
 	Id     TeamId `json:"id"`
 	Params GetTeamTrackParams
@@ -7137,6 +7654,20 @@ func (response GetTeamTrack500JSONResponse) VisitGetTeamTrackResponse(w http.Res
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetTeamTrack503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response GetTeamTrack503JSONResponse) VisitGetTeamTrackResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -7253,6 +7784,20 @@ func (response PutTeamTrack500JSONResponse) VisitPutTeamTrackResponse(w http.Res
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type PutTeamTrack503JSONResponse struct{ DataUnavailableJSONResponse }
+
+func (response PutTeamTrack503JSONResponse) VisitPutTeamTrackResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -7686,13 +8231,13 @@ func (response GetWeather503JSONResponse) VisitGetWeatherResponse(w http.Respons
 
 // StrictServerInterface represents all server handlers.
 type StrictServerInterface interface {
-	// PostAuthCode Text a login code to a +86 number (spec §2.12, 阿里云号码认证 · 短信认证)
+	// PostAuthCode Disabled; Polaris is the only login path (was a +86 SMS code request)
 	// (POST /auth/code)
 	PostAuthCode(ctx context.Context, request PostAuthCodeRequestObject) (PostAuthCodeResponseObject, error)
-	// PostAuthLogin Log in (signing up on first use) with the texted code
+	// PostAuthLogin Disabled; Polaris is the only login path (was code login)
 	// (POST /auth/login)
 	PostAuthLogin(ctx context.Context, request PostAuthLoginRequestObject) (PostAuthLoginResponseObject, error)
-	// PostAuthLogout End this token's session; the app keeps its local data (spec §2.12)
+	// PostAuthLogout Disabled; Polaris is the only login path (was Trail Echo token logout)
 	// (POST /auth/logout)
 	PostAuthLogout(ctx context.Context, request PostAuthLogoutRequestObject) (PostAuthLogoutResponseObject, error)
 	// GetAvatar A 头像, to any logged-in caller
@@ -7707,9 +8252,12 @@ type StrictServerInterface interface {
 	// DeleteMe 注销账号 (spec §2.12)
 	// (DELETE /me)
 	DeleteMe(ctx context.Context, request DeleteMeRequestObject) (DeleteMeResponseObject, error)
-	// GetMe The logged-in account
+	// GetMe The caller's Trail Echo account (read-only)
 	// (GET /me)
 	GetMe(ctx context.Context, request GetMeRequestObject) (GetMeResponseObject, error)
+	// PostMe Open or fetch the caller's Trail Echo account (idempotent provisioning)
+	// (POST /me)
+	PostMe(ctx context.Context, request PostMeRequestObject) (PostMeResponseObject, error)
 	// DeleteMeAvatar 不用头像
 	// (DELETE /me/avatar)
 	DeleteMeAvatar(ctx context.Context, request DeleteMeAvatarRequestObject) (DeleteMeAvatarResponseObject, error)
@@ -8058,6 +8606,32 @@ func (sh *strictHandler) GetMe(w http.ResponseWriter, r *http.Request, params Ge
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(GetMeResponseObject); ok {
 		if err := validResponse.VisitGetMeResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// PostMe operation middleware
+func (sh *strictHandler) PostMe(w http.ResponseWriter, r *http.Request, params PostMeParams) {
+	var request PostMeRequestObject
+
+	request.Params = params
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.PostMe(ctx, request.(PostMeRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "PostMe")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(PostMeResponseObject); ok {
+		if err := validResponse.VisitPostMeResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

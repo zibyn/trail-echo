@@ -31,11 +31,10 @@ func syncServer(t *testing.T) (http.Handler, *pgxpool.Pool, *cloud, *teams) {
 	if _, err := db.Exec(context.Background(), "DROP TABLE IF EXISTS public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE; DROP SEQUENCE IF EXISTS sync_rev;"+usersSchema+teamsSchema+syncSchema+publicTracksSchema); err != nil {
 		t.Fatal(err)
 	}
-	sms := &aliyunSMS{endpoint: (&fakeAliyun{}).serve(t).URL, keyID: "ID", secret: "S", signName: "x", template: "1", client: http.DefaultClient}
 	dir := t.TempDir()
 	tm := newTeams(pgTeams{db}, dir)
 	cl := newCloud(db, dir, 1<<30)
-	return withMiddleware(routes(1, okDB, nil, nil, nil, nil, newAccounts(sms, pgUsers{db}), tm, cl), 1), db, cl, tm
+	return withMiddleware(routes(1, okDB, nil, nil, nil, nil, newAccounts(testPolarisAuth(t), pgUsers{db}), tm, cl), 1), db, cl, tm
 }
 
 func pull(t *testing.T, h http.Handler, token string, after int64) api.Sync {
@@ -267,7 +266,7 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 		}
 	}
 	for _, q := range []string{
-		"SELECT count(*) FROM users WHERE phone = '13800138000'",
+		"SELECT count(*) FROM users WHERE polaris_sub = '13800138000'",
 		"SELECT count(*) FROM sessions WHERE user_id = 1",
 		"SELECT count(*) FROM sync_tracks WHERE user_id = 1",
 		"SELECT count(*) FROM sync_waypoints WHERE user_id = 1",
@@ -304,8 +303,8 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 	if len(got.Members) != 1 || got.Ended {
 		t.Fatalf("team: %+v", got)
 	}
-	// The number can sign up again, as a new account with nothing synced; the old tokens still see nothing.
-	re := login(t, h, "13800138000")
+	// A fresh Polaris subject gets a new empty account with nothing synced; the old tokens still see nothing.
+	re := login(t, h, "13700137000")
 	if got := me(t, h, re); got.Id == oldID {
 		t.Fatalf("reused account id %d", got.Id)
 	}
@@ -313,7 +312,7 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 		t.Fatalf("new account: %+v", s)
 	}
 	if w := do(h, "GET", "/v1/me", a2, ""); w.Code != 401 {
-		t.Fatalf("old phone after new login: %d", w.Code)
+		t.Fatalf("old credential after a new account opened: %d", w.Code)
 	}
 }
 
