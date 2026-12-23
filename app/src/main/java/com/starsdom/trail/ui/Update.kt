@@ -28,7 +28,7 @@ import kotlinx.serialization.json.jsonPrimitive
 // 应用内更新 (§2.13, #51): GitHub Release, checked at most once a day; a new one only puts a dot on 设置, and 关于
 // downloads it, checks its SHA-256 and hands it to the system installer.
 
-private const val LATEST_RELEASE = "https://api.github.com/repos/zibyn/stars-trail/releases/latest"
+private const val LATEST_RELEASE = "https://api.github.com/repos/zibyn/trail-echo/releases/latest"
 private const val PREF_RELEASE = "latest_release"
 private const val PREF_RELEASE_AT = "latest_release_checked_at"
 private const val DAY_MS = 24 * 60 * 60 * 1000L
@@ -117,7 +117,7 @@ suspend fun downloadApk(release: Release, file: File, onPercent: (Int) -> Unit =
  * Where [downloadApk] puts [release] (res/xml/file_paths.xml shares it with the installer). One name per version: the
  * same URI again would bring back the installer still open from the last update, with that update's APK in it.
  */
-fun updateFile(context: Context, release: Release) = File(context.cacheDir, "updates/stars-trail-${release.name}.apk")
+fun updateFile(context: Context, release: Release) = File(context.cacheDir, "updates/trail-echo-${release.name}.apk")
 
 /** The system installer for a [downloadApk]ed APK; the first time, it asks to allow installs from this app itself. */
 fun installApk(context: Context, file: File) = context.startActivity(

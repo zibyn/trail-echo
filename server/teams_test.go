@@ -16,7 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 // memTeams is teamStore in memory.

@@ -197,7 +197,7 @@ KEY_ALIAS=starsdom
 DEFAULT_API_URL=https://outdoor.starsdom.com:9443
 APK=$REPO/app/build/outputs/apk/release/app-release.apk
 
-banner "构建星径 release APK"
+banner "构建山应 release APK"
 
 stage "字形资源"
 FONTS="$REPO/app/src/main/assets/fonts/Noto Sans Regular"
@@ -237,7 +237,7 @@ API_URL=${API_URL:-$DEFAULT_API_URL}
 say "地址：$API_URL"
 confirm "开始构建？" || { warn "已取消"; exit 1; }
 "$REPO/gradlew" -p "$REPO" :app:assembleRelease -PstarsApiUrl="$API_URL"
-OUT=$REPO/build/stars-trail-$(git -C "$REPO" rev-parse --short HEAD).apk
+OUT=$REPO/build/trail-echo-$(git -C "$REPO" rev-parse --short HEAD).apk
 cp "$APK" "$OUT"
 say "✓ $OUT"
 

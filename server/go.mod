@@ -1,4 +1,4 @@
-module stars-trail/server
+module trail-echo/server
 
 go 1.27.1
 

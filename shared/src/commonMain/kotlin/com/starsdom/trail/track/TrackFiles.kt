@@ -299,7 +299,7 @@ private fun Double.plain(): String {
  */
 fun toGpx(name: String, segments: List<List<TrackPoint>>, waypoints: List<Waypoint> = emptyList(), planned: Boolean = false): String = buildString {
   append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-  append("<gpx version=\"1.1\" creator=\"Stars Trail\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
+  append("<gpx version=\"1.1\" creator=\"Trail Echo\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n")
   // Only 标注 (a 标注组's export, #72): no empty <trk>, which would come back as a track; the name goes in <metadata>.
   if (segments.isEmpty() && !planned) append("<metadata><name>").append(escapeXml(name)).append("</name></metadata>\n")
   // GPX 1.1 order: metadata, wpt, then rte/trk; inside wpt: ele, time, name, desc, link.

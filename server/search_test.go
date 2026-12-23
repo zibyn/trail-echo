@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 // fakeSearch stands in for Photon and 天地图: Photon answers with photon (a FeatureCollection), or 502

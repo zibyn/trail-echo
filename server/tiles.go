@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"strings"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 type tianditu struct {

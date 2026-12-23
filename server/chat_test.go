@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 type memMessage struct {

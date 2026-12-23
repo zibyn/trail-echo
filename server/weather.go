@@ -27,7 +27,7 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 	"golang.org/x/sync/singleflight"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 const (

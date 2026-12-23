@@ -1,6 +1,6 @@
-# 星径 (Stars Trail)
+# 山应 (Trail Echo)
 
-产品名是星径 / Stars Trail；Stars 是品牌。仓库名 `stars-trail`、包名 `com.starsdom.trail` 都跟产品名走（ADR 0014）；Outdoor 只留在服务端域名、S3 bucket 和镜像名里。
+产品中文名为「山应」（繁体「山應」），英文名为 Trail Echo。GitHub 仓库为 [zibyn/trail-echo](https://github.com/zibyn/trail-echo)，Gradle 工程、Go 模块前缀和 APK 文件名用 `trail-echo`。Android 包名仍为 `com.starsdom.trail`（[ADR 0018](docs/adr/0018-trail-echo.md)）。
 
 面向户外徒步者的无广告地图应用：标注地点、导入轨迹、临时组队共享位置、查看周边路线与天气。主要服务中国大陆用户，同时支持规划海外经典线路。
 

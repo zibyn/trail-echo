@@ -23,7 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 const teamsSchema = `

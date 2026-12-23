@@ -42,7 +42,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 
 /**
- * 设置 → 关于 (二级页; ux-v3 §8.6 第 11 条, C6-51, C6-52): 「星径」 and its 版本 in big type, then 数据来源 ›. With an
+ * 设置 → 关于 (二级页; ux-v3 §8.6 第 11 条, C6-51, C6-52): 「山应」 and its 版本 in big type, then 数据来源 ›. With an
  * [update] (§2.13), 新版本 and ［更新］: downloaded (its ［42%］, R15), its SHA-256 checked, then the system installer;
  * without, a 检查更新 row asks GitHub now (已是最新版本 when nothing's newer). Failures are 提示条 with 重试 (§7.1).
  */

@@ -224,13 +224,13 @@ class TeamTest {
 
   // #186: the clipboard fills the code only from an invitation (C4-53), never from any four digits.
   @Test fun codeFromTheClipboard() {
-    assertEquals("4827", clipboardCode("加入我的队伍：在星径里输入加入码 4827\n还没装星径？下载：https://example.com"))
+    assertEquals("4827", clipboardCode("加入我的队伍：在山应里输入加入码 4827\n还没装山应？下载：https://example.com"))
     assertEquals("0482", clipboardCode("加入码0482"))
     for (s in listOf(null, "", "4827", "加入码 482", "加入码 48271", "电话 1234")) assertEquals(null, clipboardCode(s), s)
   }
 
   @Test fun theInvitationNamesTheCodeAndWhereToGetTheApp() {
-    assertEquals("加入我的队伍：在星径里输入加入码 4827\n还没装星径？下载：$DOWNLOAD_URL", inviteText("4827"))
+    assertEquals("加入我的队伍：在山应里输入加入码 4827\n还没装山应？下载：$DOWNLOAD_URL", inviteText("4827"))
     assertEquals("4827", clipboardCode(inviteText("4827")))
   }
 

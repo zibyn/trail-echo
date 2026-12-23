@@ -1,4 +1,4 @@
-// Stars Trail API (spec §3.2): one Go service in front of PostgreSQL/PostGIS. Contract: openapi.yaml,
+// Trail Echo API (spec §3.2): one Go service in front of PostgreSQL/PostGIS. Contract: openapi.yaml,
 // from which api/ is generated (ADR 0004); handlers implement api.StrictServerInterface.
 package main
 
@@ -22,7 +22,7 @@ import (
 	"gocloud.dev/blob"
 	_ "gocloud.dev/blob/s3blob"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 func main() {

@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 // 10:40 Beijing time on 28 Sep 2026: the forecast starts at the 10:00 hour.

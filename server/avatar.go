@@ -12,7 +12,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 const maxAvatarSide = 512 // the app sends 256×256

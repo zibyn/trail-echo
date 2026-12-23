@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Simplified Chinese is the only UI language (ux-v3 §1); values-zh only names the app. -->
 <resources xmlns:tools="http://schemas.android.com/tools" tools:ignore="MissingTranslation">
-  <string name="app_name">Stars Trail</string>
+  <string name="app_name">Trail Echo</string>
 
   <!-- 状态条 (ux-v3 §6, C7-01…08, R15) -->
   <string name="status_location_off">定位已关闭</string>
@@ -411,7 +411,7 @@
   <string name="delete_armed">再点一次注销</string>
   <!-- 关于 (C6-51…54) -->
   <!-- R24: the name in the Chinese UI, whatever the system language. -->
-  <string name="brand">星径</string>
+  <string name="brand">山应</string>
   <string name="data_sources">数据来源</string>
   <string-array name="sources_what">
     <item>地图、徒步线路</item>
@@ -425,7 +425,7 @@
   <string-array name="sources_whose">
     <item>© OpenStreetMap contributors · ODbL 1.0</item>
     <item>Protomaps</item>
-    <item>星径用户公开，不与地图数据合并</item>
+    <item>山应用户公开，不与地图数据合并</item>
     <item>Mapterhorn</item>
     <item>Copernicus GLO-30</item>
     <item>Photon · 天地图</item>

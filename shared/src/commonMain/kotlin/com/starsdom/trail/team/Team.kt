@@ -227,12 +227,12 @@ fun fitLongSide(w: Int, h: Int, long: Int): Pair<Int, Int> {
 }
 
 /** Where 邀请 sends people without the app (§8.4 第 11 条): the latest GitHub Release, for now the one place to change. */
-const val DOWNLOAD_URL = "https://github.com/zibyn/stars-trail/releases/latest"
+const val DOWNLOAD_URL = "https://github.com/zibyn/trail-echo/releases/latest"
 
 /**
  * The 邀请 text (C4-53). Kept here, not in strings.xml, because [clipboardCode] reads it back: the two change together.
  */
-fun inviteText(code: String) = "加入我的队伍：在星径里输入加入码 $code\n还没装星径？下载：$DOWNLOAD_URL"
+fun inviteText(code: String) = "加入我的队伍：在山应里输入加入码 $code\n还没装山应？下载：$DOWNLOAD_URL"
 
 /** The code in an invitation on the clipboard (「加入码 NNNN」, §8.4 第 1 条), or null: any four digits won't do. */
 fun clipboardCode(text: CharSequence?): String? = text?.let { Regex("加入码\\s*([0-9]{4})(?![0-9])").find(it)?.groupValues?.get(1) }

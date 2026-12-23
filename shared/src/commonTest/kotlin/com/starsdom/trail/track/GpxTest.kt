@@ -17,7 +17,7 @@ class GpxTest {
     assertEquals(
       """
       <?xml version="1.0" encoding="UTF-8"?>
-      <gpx version="1.1" creator="Stars Trail" xmlns="http://www.topografix.com/GPX/1/1">
+      <gpx version="1.1" creator="Trail Echo" xmlns="http://www.topografix.com/GPX/1/1">
       <trk><name>2026-09-27 08:00</name><trkseg>
       <trkpt lat="33.96" lon="107.77"><ele>1234.5</ele><time>2026-09-21T14:13:20Z</time></trkpt>
       </trkseg><trkseg>

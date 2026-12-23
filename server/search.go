@@ -18,7 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"stars-trail/server/api"
+	"trail-echo/server/api"
 )
 
 const (
