@@ -27,6 +27,7 @@ jobs:
           path: app/src/main/assets/fonts
           key: glyphs-noto-sans-${{ hashFiles('scripts/fetch-glyphs.sh') }}
       - run: scripts/fetch-glyphs.sh
+      - run: scripts/fetch-polaris.sh
       - name: Signing
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}

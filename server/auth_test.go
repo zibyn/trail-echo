@@ -208,6 +208,48 @@ func TestBearerRoutesRefuseMissingOrUnknownTokens(t *testing.T) {
 	}
 }
 
+func TestAllBearerRoutesRefuseAnonymous(t *testing.T) {
+	h := authHandler(t, &fakeAliyun{}, "ID")
+	for _, c := range []struct{ method, path string }{
+		{"POST", "/v1/auth/logout"},
+		{"GET", "/v1/me"},
+		{"DELETE", "/v1/me"},
+		{"PUT", "/v1/me/nickname"},
+		{"PUT", "/v1/me/avatar"},
+		{"DELETE", "/v1/me/avatar"},
+		{"GET", "/v1/avatars/0123456789abcdef0123456789abcdef"},
+		{"GET", "/v1/sync"},
+		{"POST", "/v1/sync"},
+		{"POST", "/v1/sync/photos"},
+		{"GET", "/v1/sync/photos/0123456789abcdef0123456789abcdef"},
+		{"POST", "/v1/teams"},
+		{"GET", "/v1/teams/join?code=1234"},
+		{"POST", "/v1/teams/join"},
+		{"GET", "/v1/teams/1"},
+		{"GET", "/v1/teams/1/live"},
+		{"POST", "/v1/teams/1/positions"},
+		{"PUT", "/v1/teams/1/sharing"},
+		{"POST", "/v1/teams/1/leave"},
+		{"POST", "/v1/teams/1/end"},
+		{"GET", "/v1/teams/1/track"},
+		{"PUT", "/v1/teams/1/track"},
+		{"DELETE", "/v1/teams/1/track"},
+		{"POST", "/v1/teams/1/messages"},
+		{"POST", "/v1/teams/1/images"},
+		{"GET", "/v1/teams/1/images/0123456789abcdef0123456789abcdef"},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(c.method, c.path, nil))
+		if w.Code != 401 || !strings.Contains(w.Body.String(), `"unauthorized"`) {
+			t.Errorf("%s %s: %d %s", c.method, c.path, w.Code, w.Body)
+		}
+	}
+	// Health and version need no login either.
+	if w := get(h, "/v1/health"); w.Code != 200 {
+		t.Fatalf("health: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestOnlyMainlandMobileNumbers(t *testing.T) {
 	f := &fakeAliyun{}
 	h := authHandler(t, f, "ID")

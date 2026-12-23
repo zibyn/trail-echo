@@ -2,7 +2,7 @@ name: android
 on:
   push:
     branches: [main]
-    paths: [app/**, shared/**, server/openapi.yaml, gradle/**, '*.gradle.kts', gradle.properties, scripts/fetch-glyphs.sh, .github/workflows/android.yml]
+    paths: [app/**, shared/**, server/openapi.yaml, gradle/**, '*.gradle.kts', gradle.properties, scripts/fetch-glyphs.sh, scripts/fetch-polaris.sh, .github/workflows/android.yml]
   # Every PR: it's a required check (main's ruleset), and a path-filtered one would leave docs-only PRs pending forever.
   pull_request:
 jobs:
@@ -23,4 +23,5 @@ jobs:
           path: app/src/main/assets/fonts
           key: glyphs-noto-sans-${{ hashFiles('scripts/fetch-glyphs.sh') }}
       - run: scripts/fetch-glyphs.sh
+      - run: scripts/fetch-polaris.sh
       - run: ./gradlew :shared:testAndroidHostTest :app:testDebugUnitTest :app:assembleDebug

@@ -1,6 +1,7 @@
 package com.starsdom.trail.net
 
 import com.starsdom.trail.OfflineError
+import com.starsdom.trail.account.Account
 import com.starsdom.trail.retryable
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.MockRequestHandleScope
@@ -31,6 +32,15 @@ class TrailClientTest {
     respond(body, status, headersOf("Content-Type", "application/json"))
 
   private suspend fun failure(block: suspend () -> Unit) = (runCatching { block() }.exceptionOrNull() as OfflineError).code
+
+  // Public calls carry no credentials; protected ones carry only the account they were given.
+  @Test fun onlyProtectedRequestsCarryTheAccountsBearer() = runTest {
+    client { json("""{"version":"7"}""") }.getOfflineVersion()
+    assertEquals(null, requests.last().headers["Authorization"])
+    client { json("""{}""") }.getMe(block = Account("13800138000", "tok").auth())
+    assertEquals("http://x/v1/me", requests.last().url.toString())
+    assertEquals("Bearer tok", requests.last().headers["Authorization"])
+  }
 
   @Test fun everyRequestCarriesTheDeviceIdAndVersion() = runTest {
     assertEquals("7", client { json("""{"version":"7"}""") }.getOfflineVersion().body().version)

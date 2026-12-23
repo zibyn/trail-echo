@@ -229,6 +229,8 @@ func TestPhotosQuotaAndReplace(t *testing.T) {
 func TestDeleteAccountLeavesNothing(t *testing.T) {
 	h, db, cl, tm := syncServer(t)
 	a, b := login(t, h, "13800138000"), login(t, h, "13900139000")
+	a2 := login(t, h, "13800138000") // the same account on a second phone
+	oldID := me(t, h, a).Id
 	w := do(h, "POST", "/v1/sync/photos", a, string(testJPEG(t, 400, 300)))
 	var p api.Photo
 	json.Unmarshal(w.Body.Bytes(), &p)
@@ -249,6 +251,20 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 	}
 	if w := do(h, "GET", "/v1/me", a, ""); w.Code != 401 {
 		t.Fatalf("token after delete: %d", w.Code)
+	}
+	for _, tok := range []string{a, a2} {
+		for _, c := range []struct{ method, path, body string }{
+			{"GET", "/v1/me", ""},
+			{"GET", "/v1/sync", ""},
+			{"POST", "/v1/sync", `{"tracks":[` + newTrack + `],"waypoints":[]}`},
+			{"POST", "/v1/teams", `{}`},
+			{"PUT", "/v1/me/nickname", `{"nickname":"旧设备"}`},
+			{"DELETE", "/v1/me", ""},
+		} {
+			if w := do(h, c.method, c.path, tok, c.body); w.Code != 401 || !strings.Contains(w.Body.String(), `"unauthorized"`) {
+				t.Errorf("deleted token %s %s: %d %s", c.method, c.path, w.Code, w.Body)
+			}
+		}
 	}
 	for _, q := range []string{
 		"SELECT count(*) FROM users WHERE phone = '13800138000'",
@@ -288,9 +304,16 @@ func TestDeleteAccountLeavesNothing(t *testing.T) {
 	if len(got.Members) != 1 || got.Ended {
 		t.Fatalf("team: %+v", got)
 	}
-	// The number can sign up again, as a new account with nothing synced.
-	if s := pull(t, h, login(t, h, "13800138000"), 0); len(s.Tracks)+len(s.Waypoints) != 0 {
+	// The number can sign up again, as a new account with nothing synced; the old tokens still see nothing.
+	re := login(t, h, "13800138000")
+	if got := me(t, h, re); got.Id == oldID {
+		t.Fatalf("reused account id %d", got.Id)
+	}
+	if s := pull(t, h, re, 0); len(s.Tracks)+len(s.Waypoints) != 0 {
 		t.Fatalf("new account: %+v", s)
+	}
+	if w := do(h, "GET", "/v1/me", a2, ""); w.Code != 401 {
+		t.Fatalf("old phone after new login: %d", w.Code)
 	}
 }
 

@@ -262,6 +262,20 @@ class TeamSessionTest {
     assertEquals(0L, loggedOut.state.value.id)
   }
 
+  // The account is gone server-side (注销账号): the old phone is out of the team too.
+  @Test fun restoresOutOfADeletedAccount() = runTest {
+    val p = process()
+    session(scope = p).join(null).getOrThrow()
+    runCurrent()
+    p.cancel()
+    val s = session()
+    account = Account("13800000001", "deleted")
+    runCurrent()
+    assertEquals(0L, s.state.value.id)
+    assertNull(s.state.value.team)
+    assertEquals(0L, prefs.getLong(PREF_TEAM, 0L))
+  }
+
   // Joined another while the old one (its trip over, its 对话 there) was still being caught up: nothing of it comes in.
   @Test fun joinedWhileRestoring() = runTest {
     server = MemoryTeamTransport { testScheduler.currentTime }
