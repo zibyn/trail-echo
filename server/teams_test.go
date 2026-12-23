@@ -592,7 +592,8 @@ func TestLiveExpiresWithAccessToken(t *testing.T) {
 			t.Fatalf("%s live: %v %v", name, res, err)
 		}
 	}
-	short := op.accessToken(t, map[string]any{"sub": "13800138000", "exp": time.Now().Unix() + 4})
+	// A generous short window: setup and handshake must not race the expiry on a busy runner.
+	short := op.accessToken(t, map[string]any{"sub": "13800138000", "exp": time.Now().Unix() + 15})
 	c := dial(t, srv, path(team, "/live"), short)
 	if snap := next(t, c); snap.Id != team.Id || snap.Me != 1 {
 		t.Fatalf("snapshot: %+v", snap)

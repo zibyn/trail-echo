@@ -233,28 +233,59 @@ type loginProofVerifier struct {
 	issuer, clientID string
 	mu               sync.Mutex
 	verifier         *oidc.IDTokenVerifier
+	discovering      bool
 }
 
 func newLoginProofVerifier(issuer, clientID string) *loginProofVerifier {
 	return &loginProofVerifier{issuer: issuer, clientID: clientID}
 }
 
+// verifierFor returns the cached ID token verifier, or builds one from a bounded discovery
+// fetch. The mutex only guards the fields: network I/O happens unlocked, and concurrent callers
+// fail fast with errAuthUnavailable instead of queueing behind the single in-flight discovery.
+func (v *loginProofVerifier) verifierFor(ctx context.Context) (*oidc.IDTokenVerifier, error) {
+	v.mu.Lock()
+	if v.verifier != nil {
+		verifier := v.verifier
+		v.mu.Unlock()
+		return verifier, nil
+	}
+	if v.discovering {
+		v.mu.Unlock()
+		return nil, fmt.Errorf("%w: discovery in progress", errAuthUnavailable)
+	}
+	v.discovering = true
+	v.mu.Unlock()
+	fetchCtx, cancel := context.WithTimeout(ctx, polarisFetchTimeout)
+	defer cancel()
+	p, err := oidc.NewProvider(oidc.ClientContext(fetchCtx, polarisHTTPClient), v.issuer)
+	var verifier *oidc.IDTokenVerifier
+	if err == nil {
+		verifier = p.Verifier(&oidc.Config{ClientID: v.clientID, SupportedSigningAlgs: []string{oidc.RS256}})
+	}
+	v.mu.Lock()
+	v.discovering = false
+	if err == nil {
+		v.verifier = verifier
+	}
+	v.mu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errAuthUnavailable, err)
+	}
+	return verifier, nil
+}
+
 func (v *loginProofVerifier) verify(ctx context.Context, raw string, id polarisIdentity) (time.Time, error) {
 	if strings.TrimSpace(raw) == "" {
 		return time.Time{}, errInvalidLoginProof
 	}
-	v.mu.Lock()
-	if v.verifier == nil {
-		p, err := oidc.NewProvider(ctx, v.issuer)
-		if err != nil {
-			v.mu.Unlock()
-			return time.Time{}, fmt.Errorf("%w: %v", errAuthUnavailable, err)
-		}
-		v.verifier = p.Verifier(&oidc.Config{ClientID: v.clientID, SupportedSigningAlgs: []string{oidc.RS256}})
+	verifier, err := v.verifierFor(ctx)
+	if err != nil {
+		return time.Time{}, err
 	}
-	verifier := v.verifier
-	v.mu.Unlock()
-	tok, err := verifier.Verify(ctx, raw)
+	verifyCtx, cancel := context.WithTimeout(ctx, polarisFetchTimeout)
+	defer cancel()
+	tok, err := verifier.Verify(verifyCtx, raw)
 	if err != nil {
 		if verifierUnavailable(err) {
 			return time.Time{}, fmt.Errorf("%w: %v", errAuthUnavailable, err)

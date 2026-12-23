@@ -11,13 +11,21 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	polaris "github.com/zibyn/polaris/sdk/go"
 )
+
+// polarisFetchTimeout bounds the issuer discovery and JWKS fetches so a blackholed issuer
+// cannot keep protected requests waiting.
+const polarisFetchTimeout = 3 * time.Second
+
+var polarisHTTPClient = &http.Client{Timeout: polarisFetchTimeout}
 
 var (
 	errAuthUnavailable = errors.New("polaris unavailable")
@@ -37,6 +45,7 @@ type polarisAuth struct {
 	issuer, audience, clientID string
 	mu                         sync.Mutex
 	verifier                   *polaris.Verifier
+	discovering                bool
 }
 
 func newPolarisAuth(issuer, audience, clientID string) (*polarisAuth, error) {
@@ -59,18 +68,13 @@ func newPolarisAuth(issuer, audience, clientID string) (*polarisAuth, error) {
 }
 
 func (a *polarisAuth) verify(ctx context.Context, raw string) (polarisIdentity, error) {
-	a.mu.Lock()
-	if a.verifier == nil {
-		v, err := polaris.NewVerifier(ctx, a.issuer, a.audience)
-		if err != nil {
-			a.mu.Unlock()
-			return polarisIdentity{}, fmt.Errorf("%w: %v", errAuthUnavailable, err)
-		}
-		a.verifier = v
+	v, err := a.verifierFor(ctx)
+	if err != nil {
+		return polarisIdentity{}, err
 	}
-	v := a.verifier
-	a.mu.Unlock()
-	claims, err := v.VerifyAccessToken(ctx, raw)
+	verifyCtx, cancel := context.WithTimeout(ctx, polarisFetchTimeout)
+	defer cancel()
+	claims, err := v.VerifyAccessToken(verifyCtx, raw)
 	if err != nil {
 		if verifierUnavailable(err) {
 			return polarisIdentity{}, fmt.Errorf("%w: %v", errAuthUnavailable, err)
@@ -96,6 +100,37 @@ func (a *polarisAuth) verify(ctx context.Context, raw string) (polarisIdentity, 
 		return polarisIdentity{}, errInvalidToken
 	}
 	return polarisIdentity{Issuer: a.issuer, Sub: claims.Sub, Sid: extra.Sid, Exp: time.Unix(extra.Exp, 0)}, nil
+}
+
+// verifierFor returns the cached verifier, or builds one from a bounded discovery fetch.
+// The mutex only guards the fields: network I/O happens unlocked, and concurrent callers fail
+// fast with errAuthUnavailable instead of queueing behind the single in-flight discovery.
+func (a *polarisAuth) verifierFor(ctx context.Context) (*polaris.Verifier, error) {
+	a.mu.Lock()
+	if a.verifier != nil {
+		v := a.verifier
+		a.mu.Unlock()
+		return v, nil
+	}
+	if a.discovering {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: discovery in progress", errAuthUnavailable)
+	}
+	a.discovering = true
+	a.mu.Unlock()
+	fetchCtx, cancel := context.WithTimeout(ctx, polarisFetchTimeout)
+	defer cancel()
+	v, err := polaris.NewVerifier(oidc.ClientContext(fetchCtx, polarisHTTPClient), a.issuer, a.audience)
+	a.mu.Lock()
+	a.discovering = false
+	if err == nil {
+		a.verifier = v
+	}
+	a.mu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errAuthUnavailable, err)
+	}
+	return v, nil
 }
 
 // go-oidc does not expose a typed error for a failed JWKS fetch; it wraps the fetch failure

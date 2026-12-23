@@ -29,11 +29,17 @@ const (
 // access tokens the way Polaris does. Tests never mock the server's own verifier or routes.
 type fakePolaris struct {
 	*httptest.Server
-	mu            sync.Mutex
-	keys          []jose.JSONWebKey // keys served in JWKS; last signs new tokens
-	discoveryDown bool
-	jwksDown      bool
-	seq           int
+	mu               sync.Mutex
+	keys             []jose.JSONWebKey // keys served in JWKS; last signs new tokens
+	discoveryDown    bool
+	discoveryHang    bool
+	discoveryStarted chan struct{}
+	discoveryRelease chan struct{}
+	jwksDown         bool
+	jwksHang         bool
+	jwksStarted      chan struct{}
+	jwksRelease      chan struct{}
+	seq              int
 }
 
 func newRSAKey(t *testing.T, kid string) jose.JSONWebKey {
@@ -51,8 +57,23 @@ func newFakePolaris(t *testing.T) *fakePolaris {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		op.mu.Lock()
-		down := op.discoveryDown
+		down, hang := op.discoveryDown, op.discoveryHang
+		started, release := op.discoveryStarted, op.discoveryRelease
 		op.mu.Unlock()
+		if hang {
+			if started != nil {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+				http.Error(w, "discovery unavailable", http.StatusServiceUnavailable)
+			}
+			return
+		}
 		if down {
 			http.Error(w, "discovery unavailable", http.StatusServiceUnavailable)
 			return
@@ -67,9 +88,24 @@ func newFakePolaris(t *testing.T) *fakePolaris {
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		op.mu.Lock()
-		down := op.jwksDown
+		down, hang := op.jwksDown, op.jwksHang
+		started, release := op.jwksStarted, op.jwksRelease
 		keys := append([]jose.JSONWebKey(nil), op.keys...)
 		op.mu.Unlock()
+		if hang {
+			if started != nil {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+				http.Error(w, "jwks unavailable", http.StatusServiceUnavailable)
+			}
+			return
+		}
 		if down {
 			http.Error(w, "jwks unavailable", http.StatusServiceUnavailable)
 			return
