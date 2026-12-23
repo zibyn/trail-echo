@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -563,4 +564,115 @@ func (m *memTeams) activeTeams(_ context.Context, user int64) (ids []int64, err 
 		}
 	}
 	return ids, nil
+}
+
+// 06: a live socket lives only as long as the verified access token that opened it. At its exp the
+// server stops pushing, closes the socket and releases the subscription; a missing token, a token
+// for another API or an expired one cannot subscribe.
+func TestLiveExpiresWithAccessToken(t *testing.T) {
+	h, tm := teamServer(t)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	a, b := login(t, h, "13800138000"), login(t, h, "13900139000")
+	team := teamOf(t, do(h, "POST", "/v1/teams", a, `{}`))
+	do(h, "POST", "/v1/teams/join", b, `{"code":"`+team.Code+`"}`)
+	op := testPolaris()
+	now := time.Now().Unix()
+	for name, tok := range map[string]string{
+		"no token":       "",
+		"wrong audience": op.accessToken(t, map[string]any{"sub": "13800138000", "aud": "api://another-api"}),
+		"expired":        op.accessToken(t, map[string]any{"sub": "13800138000", "exp": now - 60}),
+	} {
+		r, _ := http.NewRequest("GET", srv.URL+path(team, "/live"), nil)
+		if tok != "" {
+			r.Header.Set("Authorization", "Bearer "+tok)
+		}
+		res, err := http.DefaultClient.Do(r)
+		if err != nil || res.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s live: %v %v", name, res, err)
+		}
+	}
+	short := op.accessToken(t, map[string]any{"sub": "13800138000", "exp": time.Now().Unix() + 4})
+	c := dial(t, srv, path(team, "/live"), short)
+	if snap := next(t, c); snap.Id != team.Id || snap.Me != 1 {
+		t.Fatalf("snapshot: %+v", snap)
+	}
+	// The first push before exp still arrives.
+	do(h, "POST", path(team, "/messages"), b, `{"kind":"text","text":"到期前"}`)
+	if ev := next(t, c); len(ev.Messages) != 1 || *ev.Messages[0].Text != "到期前" {
+		t.Fatalf("before expiry: %+v", ev)
+	}
+	exp := shortExpiry(short)
+	wait := time.Until(time.Unix(exp, 0)) + 2*time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+	if _, _, err := c.Read(ctx); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+		t.Fatalf("socket did not close at exp %d: %v", exp, err)
+	}
+	if time.Now().Unix() < exp {
+		t.Fatalf("socket closed before exp %d at %d", exp, time.Now().Unix())
+	}
+	// After exp nothing more reaches the old socket, and its subscription is gone.
+	do(h, "POST", path(team, "/messages"), b, `{"kind":"text","text":"到期后"}`)
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel2()
+	if _, b, err := c.Read(ctx2); err == nil {
+		t.Fatalf("message after expiry: %s", b)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tm.mu.Lock()
+		n := len(tm.subs[team.Id])
+		tm.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expired socket still subscribed: %d", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// shortExpiry reads the exp claim of a test token, to check a socket wasn't closed early.
+func shortExpiry(token string) int64 {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return 0
+	}
+	var c struct {
+		Exp int64 `json:"exp"`
+	}
+	b, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	_ = json.Unmarshal(b, &c)
+	return c.Exp
+}
+
+// 06/07: 注销账号 can cut every live subscription of one user at once without touching teammates.
+func TestLiveDisconnectUser(t *testing.T) {
+	h, tm := teamServer(t)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	a, b := login(t, h, "13800138000"), login(t, h, "13900139000")
+	team := teamOf(t, do(h, "POST", "/v1/teams", a, `{}`))
+	do(h, "POST", "/v1/teams/join", b, `{"code":"`+team.Code+`"}`)
+	ca, cb := dial(t, srv, path(team, "/live"), a), dial(t, srv, path(team, "/live"), b)
+	next(t, ca)
+	next(t, cb)
+	tm.disconnectUser(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, _, err := ca.Read(ctx); websocket.CloseStatus(err) != websocket.StatusNormalClosure {
+		t.Fatalf("disconnected socket: %v", err)
+	}
+	do(h, "POST", path(team, "/messages"), b, `{"kind":"text","text":"还在"}`)
+	if ev := next(t, cb); len(ev.Messages) != 1 || *ev.Messages[0].Text != "还在" {
+		t.Fatalf("other member affected: %+v", ev)
+	}
+	tm.mu.Lock()
+	left := len(tm.subs[team.Id])
+	tm.mu.Unlock()
+	if left != 1 {
+		t.Fatalf("subscriptions left: %d", left)
+	}
 }

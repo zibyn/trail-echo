@@ -38,7 +38,7 @@ private fun teamSession(ctx: Context): TeamSession {
   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   val session = TeamSession(
     HttpTeamTransport(trailClient(prefs, quiet = true)), SharedPrefs(prefs), ctx.filesDir.path, TrackLibrary.get(ctx), AndroidTeamEffects(ctx),
-    account = { accounts.account.value }, battery = ctx::battery, scope = scope,
+    account = { accounts.account.value }, battery = ctx::battery, scope = scope, accountEvents = accounts.events,
   )
   val main = Handler(Looper.getMainLooper())
   val cm = ctx.getSystemService(ConnectivityManager::class.java)
@@ -55,6 +55,8 @@ private fun teamSession(ctx: Context): TeamSession {
   })
   // 通知栏 by the session's state: teammates' messages not read or announced yet.
   scope.launch { session.state.collect { s -> s.team?.let { ChatAlerts.announce(ctx, it, s.readSeq, s.chatShown) } } }
+  // A sign-out or another account takes the old account's team notification away with its state.
+  scope.launch { accounts.events.collect { ChatAlerts.seen(ctx) } }
   // In a trip with location allowed, the foreground service runs (GPS, the notification); it stops itself once out.
   scope.launch {
     session.state.map { it.active }.distinctUntilChanged().collect { active ->

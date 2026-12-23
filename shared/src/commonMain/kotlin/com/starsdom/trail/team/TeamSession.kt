@@ -8,6 +8,7 @@ package com.starsdom.trail.team
 import com.starsdom.trail.OfflineError
 import com.starsdom.trail.Prefs
 import com.starsdom.trail.account.Account
+import com.starsdom.trail.account.AccountEvent
 import com.starsdom.trail.errorCode
 import com.starsdom.trail.ioDispatcher
 import com.starsdom.trail.track.ParsedTrack
@@ -19,9 +20,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -53,6 +56,8 @@ const val PREF_TEAM_LOCATION = "team_location"
 /** [Prefs]: what's typed in the 对话; a 队伍轨迹 come and not yet followed ([TrackCame.text]). */
 const val PREF_TEAM_DRAFT = "team_draft"
 const val PREF_TEAM_TRACK_CAME = "team_track_came"
+/** [Prefs]: [Account.identity] whose team the kept state and queue belong to. */
+const val PREF_TEAM_OWNER = "team_owner"
 
 /** How the team is heard: live; live but down 10 s or more (重新连接中); asked every so often (no socket); no team. */
 enum class Link { Live, Reconnecting, Polling, None }
@@ -135,6 +140,8 @@ class TeamSession(
   private val scope: CoroutineScope,
   private val io: CoroutineDispatcher = ioDispatcher,
   private val now: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+  /** 04's account session notifications: 登录完成 (SignedIn) and confirmed 失效 (SignedOut). */
+  private val accountEvents: Flow<AccountEvent> = emptyFlow(),
 ) {
   private val _state = MutableStateFlow(TeamState())
   val state: StateFlow<TeamState> = _state
@@ -146,6 +153,11 @@ class TeamSession(
   private var poll: Job? = null
   private var heartbeat: Job? = null
   private var trackFetch: Job? = null
+  /** The account whose state this session holds, and a counter that invalidates work from an earlier account/team. */
+  private var owner: Account? = null
+  private var epoch = 0L
+  /** Outbox ids with a send in flight: a network switch or reconnect must not submit one twice. */
+  private val inFlight = mutableSetOf<String>()
   /** The last fix the service gave, the last that went to the team ([shouldReport]), and the low-battery notice given. */
   private var lastFix: TeamPosition? = null
   private var lastReport: TeamPosition? = null
@@ -163,6 +175,22 @@ class TeamSession(
   // move them to [io] behind the same order if a long offline queue ever shows.
   init {
     SystemFileSystem.createDirectories(Path(dir))
+    val acct = account()
+    owner = acct
+    val savedId = prefs.getLong(PREF_TEAM, 0L)
+    val savedOwner = prefs.getString(PREF_TEAM_OWNER, null)
+    // Kept team state belongs to one account; never hand another account's state, queue or photos over.
+    if (savedId != 0L && acct != null && savedOwner != null && savedOwner != acct.identity) {
+      queueFile.delete()
+      outboxFile.delete()
+      SystemFileSystem.list(Path(dir)).filter { it.name.startsWith("outbox-") }.forEach { it.delete() }
+      prefs.put(
+        PREF_TEAM to null, PREF_TEAM_SHARING to null, PREF_TEAM_LOCATION to null, PREF_TEAM_DRAFT to null,
+        PREF_TEAM_READ to null, PREF_TEAM_TRACK to null, PREF_TEAM_TRACK_CAME to null, PREF_TEAM_SAVER to null, PREF_TEAM_OWNER to null,
+      )
+    } else if (savedId != 0L && acct != null && savedOwner == null) {
+      prefs.put(PREF_TEAM_OWNER to acct.identity)
+    }
     queue += queueFile.takeIf { it.exists() }?.readText()?.lines().orEmpty().mapNotNull(::parseQueued)
     _state.value = TeamState(
       id = prefs.getLong(PREF_TEAM, 0L),
@@ -179,32 +207,74 @@ class TeamSession(
     )
     val id = s.id
     if (id != 0L) scope.launch { restore(id) }
+    scope.launch { accountEvents.collect(::onAccountEvent) }
+  }
+
+  /** 04's account becomes available or goes away: bind state to one session, and stop old work at once. */
+  private fun onAccountEvent(e: AccountEvent) {
+    when (e) {
+      is AccountEvent.SignedIn -> {
+        val next = e.account
+        val prev = owner
+        if (prev == null || !prev.sameSession(next)) clearTeam(keep = false)
+        owner = next
+      }
+      is AccountEvent.SignedOut -> {
+        val prev = owner
+        if (prev != null && e.account != null && !e.account.sameSession(prev)) return
+        clearTeam(keep = false)
+        owner = null
+      }
+    }
   }
 
   /** Back in team [id] after the app was killed: still in it (caught up, then on as before), or out. */
   private suspend fun restore(id: Long) {
     if (s.id != id) return
-    val acct = account() ?: return forget()
+    val acct = account() ?: return clearTeam(keep = false).also { owner = null }
+    if (!bindAccount(acct)) return
+    val mine = epoch
     try {
       val t = transport.team(acct, id, 0)
-      if (s.id == id) onTeam(t)
+      if (epoch == mine && s.id == id && account()?.sameSession(acct) == true) onTeam(t)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       // Offline: on as before, the socket (or a poll) catches up once there's signal.
-      if (gone(e) && s.id == id) return forget()
+      if (gone(e) && epoch == mine && s.id == id) return forget()
     }
-    if (s.id != id) return
+    if (epoch != mine || s.id != id) return
     link()
     sendQueued()
   }
 
-  private fun gone(e: Throwable) = e.errorCode == "team_not_found" || e.errorCode == "unauthorized"
+  // Only a confirmed membership loss ends the team here. A single 401 (or a failed refresh) is retried
+  // with backoff; confirmed account invalidation comes from AccountSession's SignedOut (accountEvents).
+  private fun gone(e: Throwable) = e.errorCode == "team_not_found"
+
+  /**
+   * Binds this session to [acct]. False if [acct] is a different session than the state belonged to: the old
+   * account's team work is cleared and must not continue. Also covers a switch whose event has not arrived yet.
+   */
+  private fun bindAccount(acct: Account): Boolean {
+    val prev = owner
+    if (prev != null && !prev.sameSession(acct)) {
+      clearTeam(keep = false)
+      owner = acct
+      return false
+    }
+    if (prev == null) owner = acct
+    return true
+  }
 
   // —— 建队 / 加入 / 退出 / 结束 ——
 
   /** The 队伍卡片 for [code], joining nothing. */
-  suspend fun card(code: String): TeamCard = transport.card(account() ?: throw OfflineError("unauthorized"), code)
+  suspend fun card(code: String): TeamCard {
+    val acct = account() ?: throw OfflineError("unauthorized")
+    bindAccount(acct)
+    return transport.card(acct, code)
+  }
 
   /**
    * 创建队伍 ([code] null) or joins [code]; the team left for it (the server leaves it too) is over here. Not sharing
@@ -212,9 +282,13 @@ class TeamSession(
    */
   suspend fun join(code: String?): Result<Team> = withContext(home) {
     val acct = account() ?: return@withContext Result.failure(OfflineError("unauthorized"))
+    bindAccount(acct)
+    val mine = epoch
     runCatching { if (code == null) transport.create(acct) else transport.join(acct, code) }.onSuccess { t ->
+      if (epoch != mine || account()?.sameSession(acct) != true) return@onSuccess
       forget()
-      prefs.put(PREF_TEAM to t.id, PREF_TEAM_LOCATION to null)
+      owner = acct
+      prefs.put(PREF_TEAM to t.id, PREF_TEAM_LOCATION to null, PREF_TEAM_OWNER to acct.identity)
       _state.update { it.copy(id = t.id, location = null, sharing = true) }
       onTeam(t)
       link()
@@ -225,20 +299,25 @@ class TeamSession(
   suspend fun leave(): Result<Unit> = withContext(home) {
     val id = s.id
     val acct = account() ?: return@withContext Result.failure(OfflineError("unauthorized"))
+    if (!bindAccount(acct)) return@withContext Result.failure(OfflineError("unauthorized"))
+    val mine = epoch
     runCatching {
       try {
         transport.leave(acct, id)
       } catch (e: OfflineError) {
         if (e.code != "team_not_found") throw e
       }
-    }.onSuccess { if (s.id == id) forget() }
+    }.onSuccess { if (epoch == mine && s.id == id) forget() }
   }
 
   /** 结束行程 (发起人): ended here as soon as the server has it, not when the socket says so (#137). */
   suspend fun end(): Result<Unit> = withContext(home) {
     val id = s.id
     val acct = account() ?: return@withContext Result.failure(OfflineError("unauthorized"))
+    if (!bindAccount(acct)) return@withContext Result.failure(OfflineError("unauthorized"))
+    val mine = epoch
     runCatching { transport.end(acct, id) }.onSuccess {
+      if (epoch != mine) return@onSuccess
       val t = s.team?.takeIf { it.id == id && !it.ended } ?: return@onSuccess
       _state.update { it.copy(team = t.copy(ended = true, members = t.members.map { m -> m.copy(sharing = false) })) }
       tripEnded(byInitiator = false)
@@ -247,27 +326,53 @@ class TeamSession(
 
   /** Out of the team here (left, removed, logged out): what was kept for it goes. */
   fun forget() {
-    val id = s.id
-    if (id == 0L) return
+    if (s.id == 0L) return
+    clearTeam(keep = true)
+  }
+
+  /**
+   * Stops the trip and clears the team's work. [keep] keeps the same account's local read/track preferences
+   * (leaving a team); otherwise everything account-bound goes, so nothing of one account reaches the next.
+   */
+  private fun clearTeam(keep: Boolean) {
+    val old = s
+    val tripOverId = old.id.takeIf { it != 0L && old.team?.ended != true }
     stopTrip()
     poll?.cancel()
     poll = null
     trackFetch?.cancel()
-    if (s.team?.ended != true) effects.tripOver(id, byInitiator = false)
-    for (o in s.outbox) o.photo?.let { Path(it).delete() }
+    trackFetch = null
+    if (tripOverId != null) effects.tripOver(tripOverId, byInitiator = false)
+    for (o in old.outbox) o.photo?.let { Path(it).delete() }
     outboxFile.delete()
-    prefs.put(PREF_TEAM to null, PREF_TEAM_SHARING to null, PREF_TEAM_LOCATION to null, PREF_TEAM_DRAFT to null)
-    _state.value = TeamState(saver = s.saver, readSeq = s.readSeq, teamTrack = s.teamTrack, trackCame = s.trackCame, chatShown = s.chatShown)
+    if (!keep) SystemFileSystem.list(Path(dir)).filter { it.name.startsWith("outbox-") }.forEach { it.delete() }
+    if (keep) {
+      prefs.put(PREF_TEAM to null, PREF_TEAM_SHARING to null, PREF_TEAM_LOCATION to null, PREF_TEAM_DRAFT to null, PREF_TEAM_OWNER to null)
+      _state.value = TeamState(saver = old.saver, readSeq = old.readSeq, teamTrack = old.teamTrack, trackCame = old.trackCame, chatShown = old.chatShown)
+    } else {
+      prefs.put(
+        PREF_TEAM to null, PREF_TEAM_SHARING to null, PREF_TEAM_LOCATION to null, PREF_TEAM_DRAFT to null,
+        PREF_TEAM_READ to null, PREF_TEAM_TRACK to null, PREF_TEAM_TRACK_CAME to null, PREF_TEAM_SAVER to null, PREF_TEAM_OWNER to null,
+      )
+      _state.value = TeamState()
+    }
+    inFlight.clear()
+    epoch++
   }
 
   /** Location allowed or not (the activity asked, or found it changed): share, or tell the team I don't and ask instead. */
   fun locationAllowed(ok: Boolean) {
     if (s.id == 0L || s.location == ok) return
+    val acct = account()
+    if (acct != null && !bindAccount(acct)) return link()
     prefs.put(PREF_TEAM_LOCATION to if (ok) "yes" else "no")
     _state.update { it.copy(location = ok) }
     s.team?.let(::showTeam)
     val id = s.id
-    if (!ok) account()?.let { acct -> scope.launch { runCatching { transport.setSharing(acct, id, false) } } }
+    if (!ok && acct != null) {
+      val mine = epoch
+      scope.launch { if (epoch == mine && account()?.sameSession(acct) == true) runCatching { transport.setSharing(acct, id, false) } }
+    }
     link()
   }
 
@@ -342,11 +447,14 @@ class TeamSession(
   /** The socket to team [id], again after it drops: 5 s, doubling up to a minute; out once the server says I'm out. */
   private fun connect(id: Long) = scope.launch {
     var wait = RECONNECT_MS
+    val mine = epoch
     while (true) {
-      val acct = account() ?: return@launch forget()
+      if (epoch != mine) return@launch
+      val acct = account() ?: run { clearTeam(keep = false); owner = null; return@launch }
+      if (!bindAccount(acct)) return@launch
       try {
         transport.live(acct, id, s.team?.takeIf { it.id == id }?.cursor ?: 0L).collect { e ->
-          when (e) {
+          if (epoch == mine) when (e) {
             Live.Open -> {
               wait = RECONNECT_MS
               up()
@@ -360,7 +468,7 @@ class TeamSession(
       } catch (e: Exception) {
         if (gone(e)) return@launch forget()
       }
-      if (s.id != id || !s.active) return@launch
+      if (epoch != mine || s.id != id || !s.active) return@launch
       // §8.4 第 15 条: 重新连接中 only once it has been down 10 s, so a short gap shows nothing.
       if (down == null) down = scope.launch {
         delay(10_000)
@@ -380,8 +488,10 @@ class TeamSession(
   /** Signal is back: the team hears whether I share (it may have changed offline), then what queued up. */
   private fun opened(acct: Account, id: Long) {
     val on = s.sharing
+    val mine = epoch
     scope.launch {
       uplink.withLock {
+        if (epoch != mine || account()?.sameSession(acct) != true) return@launch
         runCatching { transport.setSharing(acct, id, on) }
         sendQueue()
       }
@@ -393,13 +503,15 @@ class TeamSession(
   private suspend fun catchUp() {
     val id = s.id
     val acct = account() ?: return
+    if (!bindAccount(acct)) return
+    val mine = epoch
     try {
       val t = transport.team(acct, id, s.team?.takeIf { it.id == id }?.cursor ?: 0L)
-      if (s.id == id) onTeam(t)
+      if (epoch == mine && s.id == id && account()?.sameSession(acct) == true) onTeam(t)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      if (gone(e) && s.id == id) forget()
+      if (gone(e) && epoch == mine && s.id == id) forget()
     }
   }
 
@@ -475,16 +587,18 @@ class TeamSession(
   private suspend fun sendQueue() {
     val id = s.id
     val acct = account() ?: return
+    if (!bindAccount(acct)) return
+    val mine = epoch
     val sending = queue.toList().takeIf { it.isNotEmpty() } ?: return
     try {
       transport.postPositions(acct, id, uploadOrder(sending))
-      if (s.id != id) return
+      if (epoch != mine || s.id != id || account()?.sameSession(acct) != true) return
       queue.subList(0, minOf(sending.size, queue.size)).clear()
       queueFile.writeText(queue.joinToString("") { queuedLine(it) + "\n" })
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
-      if (s.id != id) return
+      if (epoch != mine || s.id != id) return
       val t = s.team
       // Not heard yet (back offline after the app was killed): asked, the ended team comes as any change does.
       if (e.errorCode == "team_ended") if (t == null) catchUp() else if (!t.ended) {
@@ -499,13 +613,18 @@ class TeamSession(
   fun setSharing(on: Boolean) {
     val id = s.id
     if (id == 0L || s.sharing == on) return
+    val acct = account()
+    if (acct != null && !bindAccount(acct)) return
+    if (s.id != id) return
     prefs.put(PREF_TEAM_SHARING to on)
     _state.update { it.copy(sharing = on) }
     s.team?.let(::showTeam)
     lastReport = null
-    val acct = account() ?: return
+    if (acct == null) return
+    val mine = epoch
     scope.launch {
       uplink.withLock {
+        if (epoch != mine || account()?.sameSession(acct) != true) return@launch
         if (!on) {
           effects.stoppedSharing(id)
           queue.clear()
@@ -587,21 +706,27 @@ class TeamSession(
    */
   private fun attempt(id: String) {
     val o = s.outbox.firstOrNull { it.id == id } ?: return
+    if (id in inFlight) return
     val acct = account() ?: run {
       outgoing(id) { it.copy(state = SendState.Failed) }
       return saveOutbox()
     }
+    if (!bindAccount(acct)) return
     if (!online) return outgoing(id) { it.copy(state = SendState.Queued) }
+    inFlight += id
+    val mine = epoch
     outgoing(id) { it.copy(state = SendState.Sending) }
     scope.launch {
       try {
         val json = o.json ?: run {
           val jpeg = withContext(io) { Path(o.photo!!).readBytes() }
-          val image = transport.uploadImage(acct, o.team, jpeg) { p -> scope.launch { outgoing(id) { it.copy(progress = p) } } }
+          val image = transport.uploadImage(acct, o.team, jpeg) { p -> scope.launch { if (epoch == mine) outgoing(id) { it.copy(progress = p) } } }
+          if (epoch != mine || account()?.sameSession(acct) != true) return@launch
           // Uploaded once: a resend only posts the message.
           messageJson("image", image = image, key = o.id).also { j -> outgoing(id) { it.copy(json = j) }; saveOutbox() }
         }
         val m = transport.postMessage(acct, o.team, json)
+        if (epoch != mine || account()?.sameSession(acct) != true) return@launch
         o.photo?.let { Path(it).delete() }
         _state.update { it.copy(outbox = it.outbox.filter { x -> x.id != id }) }
         saveOutbox()
@@ -609,10 +734,13 @@ class TeamSession(
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
+        if (epoch != mine) return@launch
         // Its photo gone (storage cleared): sending again won't help (C4-36).
         if (o.json == null && o.photo?.let { Path(it).exists() } != true) _state.update { it.copy(outbox = it.outbox.filter { x -> x.id != id }) }
         else outgoing(id) { it.copy(state = sendStateAfter(e.errorCode, online), progress = null) }
         saveOutbox()
+      } finally {
+        inFlight.remove(id)
       }
     }
   }
@@ -643,6 +771,7 @@ class TeamSession(
   /** A 对话 photo (or its thumbnail); null if it can't be had. */
   suspend fun image(id: String, thumb: Boolean): ByteArray? {
     val acct = account() ?: return null
+    if (!bindAccount(acct)) return null
     return runCatching { transport.image(acct, s.id, id, thumb) }.getOrNull()
   }
 
@@ -661,9 +790,12 @@ class TeamSession(
       _state.update { it.copy(fetchingTrack = true) }
       try {
         while (true) {
+          val acct = account() ?: return@launch
+          if (!bindAccount(acct)) return@launch
+          val mine = epoch
           val got = try {
-            val acct = account() ?: return@launch
             val (r, segments) = parseTeamTrack(transport.track(acct, t.id))
+            if (epoch != mine || account()?.sameSession(acct) != true) return@launch
             r to library.save(ParsedTrack(r.name, false, segments), r.name, uuid = teamTrackCopyUuid(r.uuid))
           } catch (e: CancellationException) {
             throw e
@@ -671,7 +803,7 @@ class TeamSession(
             null
           }
           if (got != null) {
-            if (s.id == t.id) trackCame(t.id, got.first, got.second)
+            if (epoch == mine && s.id == t.id) trackCame(t.id, got.first, got.second)
             break
           }
           delay(30_000)
@@ -710,6 +842,7 @@ class TeamSession(
   suspend fun giveTrack(id: Long, start: TrackStart): Result<Long?> = withContext(home) { runCatching {
     val team = s.id
     val acct = account() ?: throw OfflineError("unauthorized")
+    if (!bindAccount(acct)) throw OfflineError("unauthorized")
     val replaced = s.teamTrack?.takeIf { it.team == team && it.version == 0L }?.track
     val d = library.given(id) ?: throw OfflineError(null)
     // Its segments are WGS-84 whatever the track's 纠偏, as the snapshot wants.
@@ -719,7 +852,11 @@ class TeamSession(
   } }
 
   /** 发起人: no 队伍轨迹. */
-  suspend fun dropTrack(): Result<Unit> = runCatching { transport.deleteTrack(account() ?: throw OfflineError("unauthorized"), s.id) }
+  suspend fun dropTrack(): Result<Unit> = runCatching {
+    val acct = account() ?: throw OfflineError("unauthorized")
+    if (!bindAccount(acct)) throw OfflineError("unauthorized")
+    transport.deleteTrack(acct, s.id)
+  }
 
   /** The platform's way to the process's one (Android: TeamSession.get(context)). */
   companion object
