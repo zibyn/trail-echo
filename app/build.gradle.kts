@@ -24,6 +24,11 @@ android {
     // The API (server/). Before launch it's the LAN test server (ADR 0003): put
     // The API (deploy/README.md). Another server, e.g. one on this machine from the emulator: -PstarsApiUrl=http://10.0.2.2:8080.
     buildConfigField("String", "API_URL", "\"${providers.gradleProperty("starsApiUrl").getOrElse("https://outdoor.starsdom.com:9443")}\"")
+    // The Polaris instance and the Trail Echo native public Application; only these two, no secrets.
+    val polarisIssuer = providers.gradleProperty("polarisIssuer").orElse(providers.environmentVariable("POLARIS_ISSUER")).getOrElse("")
+    val polarisClientId = providers.gradleProperty("polarisClientId").orElse(providers.environmentVariable("POLARIS_CLIENT_ID")).getOrElse("")
+    buildConfigField("String", "POLARIS_ISSUER", "\"$polarisIssuer\"")
+    buildConfigField("String", "POLARIS_CLIENT_ID", "\"$polarisClientId\"")
   }
   buildFeatures { buildConfig = true }
   // Release signing, configured by scripts/build-apk.sh; without keystore.properties assembleRelease is unsigned.

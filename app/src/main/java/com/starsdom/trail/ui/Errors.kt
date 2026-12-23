@@ -35,6 +35,14 @@ fun reasonOf(code: String?): Int = when (code) {
   "sms_too_frequent" -> R.string.reason_sms_frequent
   "sms_unavailable" -> R.string.reason_sms_unavailable
   "rate_limited" -> R.string.reason_rate_limited
+  "password_invalid" -> R.string.login_password_invalid
+  "unsupported_step" -> R.string.login_upgrade_required
+  "passkey_unavailable" -> R.string.login_passkey_unavailable
+  "login_method_not_allowed" -> R.string.login_method_not_allowed
+  "no_login_method" -> R.string.login_no_method
+  "application_access_denied" -> R.string.login_access_denied
+  "registration_closed" -> R.string.login_registration_closed
+  "signed_out" -> R.string.reason_logged_out
   "checksum" -> R.string.reason_checksum
   else -> R.string.reason_server
 }

@@ -37,7 +37,8 @@ class TrailClientTest {
   @Test fun onlyProtectedRequestsCarryTheAccountsBearer() = runTest {
     client { json("""{"version":"7"}""") }.getOfflineVersion()
     assertEquals(null, requests.last().headers["Authorization"])
-    client { json("""{}""") }.getMe(block = Account("13800138000", "tok").auth())
+    val account = Account(id = 1, environment = "test", generation = 1) { "tok" }
+    client { json("""{}""") }.getMe(block = account.auth())
     assertEquals("http://x/v1/me", requests.last().url.toString())
     assertEquals("Bearer tok", requests.last().headers["Authorization"])
   }
@@ -86,12 +87,12 @@ class TrailClientTest {
   }
 
   @Test fun aPostIsNotSentTwice() = runTest {
-    assertEquals("offline", failure { client { throw SocketException("Connection reset") }.postAuthLogout() })
+    assertEquals("offline", failure { client { throw SocketException("Connection reset") }.postMe() })
     assertEquals(1, requests.size)
   }
 
   @Test fun anIdempotentPostGoesOnceMore() = runTest {
-    failure { client { throw SocketException("Connection reset") }.postAuthLogout { idempotent() } }
+    failure { client { throw SocketException("Connection reset") }.postMe { idempotent() } }
     assertEquals(2, requests.size)
   }
 

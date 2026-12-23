@@ -67,7 +67,7 @@ class MemoryTeamTransport(private val now: () -> Long = { 0L }) : TeamTransport 
 
   private class Stream(val team: MemTeam, val user: Long, var cursor: Long, val ch: Channel<Team>)
 
-  fun account(user: Long) = Account("1380000000$user", "u$user")
+  fun account(user: Long) = Account(id = user, environment = "test", generation = 1) { "u$user" }
 
   /** The open streams drop, as when the signal goes for a moment. */
   fun drop() = streams.toList().forEach { it.ch.close(OfflineError("offline")) }
@@ -80,12 +80,12 @@ class MemoryTeamTransport(private val now: () -> Long = { 0L }) : TeamTransport 
 
   private fun name(user: Long) = "队员$user"
 
-  private fun userOf(a: Account): Long {
+  private suspend fun userOf(a: Account): Long {
     if (!online) throw OfflineError("offline")
-    return a.token.removePrefix("u").toLongOrNull() ?: throw OfflineError("unauthorized")
+    return a.token().removePrefix("u").toLongOrNull() ?: throw OfflineError("unauthorized")
   }
 
-  private fun member(account: Account, id: Long): Pair<MemTeam, Long> {
+  private suspend fun member(account: Account, id: Long): Pair<MemTeam, Long> {
     val u = userOf(account)
     val t = teams.firstOrNull { it.id == id && it.members.any { m -> m.id == u } } ?: throw OfflineError("team_not_found")
     return t to u

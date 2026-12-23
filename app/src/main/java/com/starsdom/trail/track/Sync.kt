@@ -11,7 +11,7 @@ import android.net.Uri
 import android.util.Log
 import com.starsdom.trail.OfflineError
 import com.starsdom.trail.account.Account
-import com.starsdom.trail.account.AccountStore
+import com.starsdom.trail.account.AccountRuntime
 import com.starsdom.trail.net.client.BaseApi
 import com.starsdom.trail.net.model.DatumDto
 import com.starsdom.trail.net.model.SyncChangesDto
@@ -198,9 +198,9 @@ object CloudSync {
   /** Turns 同步 on for [account]; a different account than last time gets all local data uploaded again. */
   fun enable(context: Context, account: Account) {
     val prefs = context.getSharedPreferences("prefs", Context.MODE_PRIVATE)
-    if (prefs.getString(PREF_SYNC_ACCOUNT, null) != account.phone) {
+    if (prefs.getString(PREF_SYNC_ACCOUNT, null) != account.identity) {
       TrackDb.get(context).resetSync()
-      prefs.edit().putString(PREF_SYNC_ACCOUNT, account.phone).putLong(PREF_SYNC_CURSOR, 0).apply()
+      prefs.edit().putString(PREF_SYNC_ACCOUNT, account.identity).putLong(PREF_SYNC_CURSOR, 0).apply()
     }
     prefs.edit().putBoolean(PREF_SYNC, true).apply()
     request(context)
@@ -216,7 +216,7 @@ object CloudSync {
   private fun run(ctx: Context) {
     val prefs = ctx.getSharedPreferences("prefs", Context.MODE_PRIVATE)
     if (!prefs.getBoolean(PREF_SYNC, false)) return
-    val account = AccountStore(prefs).get() ?: return
+    val account = AccountRuntime.session(ctx).account.value ?: return
     val api = trailClient(prefs, quiet = true)
     val db = TrackDb.get(ctx)
     runBlocking {
@@ -227,21 +227,20 @@ object CloudSync {
   }
 
   private suspend fun push(ctx: Context, prefs: android.content.SharedPreferences, api: BaseApi, account: Account, db: TrackDb) {
-    val auth = account.auth()
-    // One request per track: a new one carries all its points.
+    // One request per track: a new one carries all its points. Each request takes a live token for the account.
     for (t in db.pendingTracks()) {
       val (change, bits) = trackChange(t, if (t.synced) null else db.rawPoints(t.id))
-      api.postSync(syncChangesDto = syncChanges(listOf(change), emptyList()), block = auth)
+      api.postSync(syncChangesDto = syncChanges(listOf(change), emptyList()), block = account.auth())
       if (t.deleted) db.purgeTrack(t.id) else db.pushed("track", t.id, bits, t.edits)
     }
     // Before the 标注 that name them.
     val groups = db.pendingGroups().map { it to groupChange(it) }
-    if (groups.isNotEmpty()) api.postSync(syncChangesDto = syncChanges(emptyList(), emptyList(), groups.map { it.second.first }), block = auth)
+    if (groups.isNotEmpty()) api.postSync(syncChangesDto = syncChanges(emptyList(), emptyList(), groups.map { it.second.first }), block = account.auth())
     for ((g, c) in groups) if (g.deleted) db.purgeGroup(g.id) else db.pushed("waypoint_group", g.id, c.second, g.edits)
     val unmetered = !ctx.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered
     if (unmetered || prefs.getBoolean(PREF_SYNC_MOBILE_PHOTOS, false)) {
       for (w in db.pendingWaypoints()) if (!w.deleted && w.photo != null && w.photoId == null) {
-        val id = runCatching { api.postSyncPhoto(string = shrinkPhoto(ctx, Uri.fromFile(File(w.photo))), bodyType = typeInfo<ByteArray>(), block = auth).body().photo }.getOrElse {
+        val id = runCatching { api.postSyncPhoto(string = shrinkPhoto(ctx, Uri.fromFile(File(w.photo))), bodyType = typeInfo<ByteArray>(), block = account.auth()).body().photo }.getOrElse {
           // Over quota, or the file is gone or unreadable: it stays (or goes) with this phone only.
           if (it is OfflineError && it.code != "photo_quota_exceeded") throw it
           ""
@@ -252,20 +251,19 @@ object CloudSync {
     // Left out: known ones whose only change is a photo still waiting for Wi-Fi.
     val changes = db.pendingWaypoints().map { it to waypointChange(it) }.filter { (w, c) -> !w.synced || w.deleted || c.second != 0 }
     for (chunk in changes.chunked(500)) {
-      api.postSync(syncChangesDto = syncChanges(emptyList(), chunk.map { it.second.first }), block = auth)
+      api.postSync(syncChangesDto = syncChanges(emptyList(), chunk.map { it.second.first }), block = account.auth())
       for ((w, c) in chunk) if (w.deleted) db.purgeWaypoint(w.id) else db.pushed("waypoint", w.id, c.second, w.edits)
     }
   }
 
   private suspend fun pull(ctx: Context, prefs: android.content.SharedPreferences, api: BaseApi, account: Account, db: TrackDb) {
-    val auth = account.auth()
     var cursor = prefs.getLong(PREF_SYNC_CURSOR, 0)
     var changed = false
     // 标注组, then 标注, after every page of tracks, so each finds its 轨迹 or 标注组 however the pages fell.
     val groups = mutableListOf<SyncGroup>()
     val waypoints = mutableListOf<SyncWaypoint>()
     do {
-      val page = api.getSync(after = cursor, block = auth).body().toPage()
+      val page = api.getSync(after = cursor, block = account.auth()).body().toPage()
       for (t in page.tracks) changed = db.applyTrack(t) || changed
       groups += page.groups
       waypoints += page.waypoints
@@ -275,7 +273,7 @@ object CloudSync {
     val photos = File(ctx.filesDir, "photos").apply { mkdirs() }
     // TrackDb asks for the photo as it takes the 标注 in, blocking: this thread is the sync's own.
     for (w in waypoints) changed = db.applyWaypoint(w) { id ->
-      val jpeg = runBlocking { api.prepareGetSyncPhoto(photo = id, block = auth).execute { it.bodyAsBytes() } }
+      val jpeg = runBlocking { api.prepareGetSyncPhoto(photo = id, block = account.auth()).execute { it.bodyAsBytes() } }
       File(photos, "sync-$id.jpg").apply { writeBytes(jpeg) }.path
     } || changed
     prefs.edit().putLong(PREF_SYNC_CURSOR, cursor).apply()

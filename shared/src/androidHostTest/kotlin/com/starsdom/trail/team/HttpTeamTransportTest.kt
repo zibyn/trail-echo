@@ -43,7 +43,7 @@ class HttpTeamTransportTest : TeamTransportContract() {
     val memory = MemoryTeamTransport()
     // The memory transport is single-threaded; the server's calls take turns.
     val one = Dispatchers.Default.limitedParallelism(1)
-    fun ApplicationCall.account() = Account("", request.headers["Authorization"]!!.removePrefix("Bearer "))
+    fun ApplicationCall.account() = memory.account(request.headers["Authorization"]!!.removePrefix("Bearer u").toLong())
     fun ApplicationCall.id() = parameters["id"]!!.toLong()
     suspend fun ApplicationCall.refuse(e: OfflineError) =
       respondText("""{"error":"${e.code}"}""", ContentType.Application.Json, if (e.code == "team_not_found") HttpStatusCode.NotFound else HttpStatusCode.BadRequest)

@@ -269,7 +269,7 @@ class TeamSessionTest {
     runCurrent()
     p.cancel()
     val s = session()
-    account = Account("13800000001", "deleted")
+    account = Account(id = 1, environment = "test", generation = 2) { "deleted" }
     runCurrent()
     assertEquals(0L, s.state.value.id)
     assertNull(s.state.value.team)

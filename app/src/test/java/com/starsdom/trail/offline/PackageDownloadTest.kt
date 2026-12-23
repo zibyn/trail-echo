@@ -27,12 +27,14 @@ class PackageDownloadTest {
 
   private val api = trailClient("http://api", "device", 5, MockEngine { req ->
     asked += req.url.toString()
+    assertEquals(null, req.headers["Authorization"])
     respond(answer(), HttpStatusCode.OK, headersOf("Content-Type", "application/json"))
   }) {}
 
   private fun storage() = HttpClient(MockEngine { req ->
     asked += req.url.toString()
     assertEquals(null, req.headers["X-Device-Id"])
+    assertEquals(null, req.headers["Authorization"])
     when (req.url.encodedPath) {
       "/b" -> respond(basemap, HttpStatusCode.OK)
       else -> respond(byteArrayOf(1, 2), HttpStatusCode.OK)

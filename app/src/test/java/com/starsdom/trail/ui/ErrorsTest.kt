@@ -23,5 +23,13 @@ class ErrorsTest {
     assertEquals(R.string.reason_sms_frequent, reasonOf("sms_too_frequent"))
     assertEquals(R.string.reason_sms_unavailable, reasonOf("sms_unavailable"))
     assertEquals(R.string.reason_rate_limited, reasonOf("rate_limited"))
+    assertEquals(R.string.login_password_invalid, reasonOf("password_invalid"))
+    assertEquals(R.string.login_upgrade_required, reasonOf("unsupported_step"))
+    assertEquals(R.string.login_passkey_unavailable, reasonOf("passkey_unavailable"))
+    assertEquals(R.string.login_method_not_allowed, reasonOf("login_method_not_allowed"))
+    assertEquals(R.string.login_no_method, reasonOf("no_login_method"))
+    assertEquals(R.string.login_access_denied, reasonOf("application_access_denied"))
+    assertEquals(R.string.login_registration_closed, reasonOf("registration_closed"))
+    assertEquals(R.string.reason_logged_out, reasonOf("signed_out"))
   }
 }

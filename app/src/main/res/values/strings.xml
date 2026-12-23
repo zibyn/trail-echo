@@ -179,6 +179,7 @@
 
   <!-- 提示条 (§6) -->
   <string name="hint_team_no_permission">队友看不到你</string>
+  <string name="hint_logged_in">已登录</string>
   <string name="hint_logged_in_syncing">已登录 · 同步中</string>
   <string name="hint_account_deleted">已注销 · 本机轨迹还在</string>
   <string name="hint_copied">已复制坐标</string>
@@ -299,6 +300,35 @@
   <string name="login_title">登录</string>
   <string name="login_reason">登录后可用队伍和同步</string>
   <string name="login_reason_team">登录后加入队伍</string>
+  <string name="login_terms_agree">我已阅读并同意</string>
+  <string name="login_terms_terms">用户协议</string>
+  <string name="login_terms_and">和</string>
+  <string name="login_terms_privacy">隐私政策</string>
+  <string name="login_bind_phone_title">绑定手机号</string>
+  <string name="login_password_title">设置密码</string>
+  <string name="login_password_hint">密码</string>
+  <string name="login_password_set">设置并继续</string>
+  <string name="login_password_invalid">密码不符合要求</string>
+  <string name="login_totp_title">两步验证</string>
+  <string name="login_totp_hint">验证器上的 6 位码</string>
+  <string name="login_totp_submit">验证</string>
+  <string name="login_use_recovery">用恢复码</string>
+  <string name="login_recovery_hint">恢复码</string>
+  <string name="login_recovery_submit">验证</string>
+  <string name="login_passkey_button">用 Passkey 验证</string>
+  <string name="login_passkey_unavailable">此设备不能用 Passkey · 改用恢复码</string>
+  <string name="login_second_factor_title">两步验证</string>
+  <string name="login_second_factor_sms">发短信验证码</string>
+  <string name="login_second_factor_email">发邮件验证码</string>
+  <string name="login_second_factor_totp">验证器验证码</string>
+  <string name="login_second_factor_passkey">Passkey</string>
+  <string name="login_choose_second_factor">选择两步验证方式</string>
+  <string name="login_upgrade_required">请升级 App 后再登录</string>
+  <string name="login_method_not_allowed">该应用不允许这种登录方式</string>
+  <string name="login_no_method">该应用没有可用的登录方式</string>
+  <string name="login_access_denied">没有该应用的使用权限</string>
+  <string name="login_registration_closed">暂未开放注册</string>
+  <string name="result_login_failed">登录失败</string>
   <!-- C4-01…09: 进队伍 -->
   <string name="team_title">队伍</string>
   <string name="team_code_prompt">输入队友给的 4 位码</string>

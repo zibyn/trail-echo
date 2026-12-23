@@ -10,7 +10,7 @@ import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import com.starsdom.trail.SharedPrefs
-import com.starsdom.trail.account.AccountStore
+import com.starsdom.trail.account.AccountRuntime
 import com.starsdom.trail.offline.trailClient
 import com.starsdom.trail.recording.AndroidTeamEffects
 import com.starsdom.trail.recording.RecordingService
@@ -34,11 +34,11 @@ fun TeamSession.Companion.get(context: Context): TeamSession =
 /** The session on Android: the HTTP transport, the 行程轨迹 and notices, the network, 对话 notifications, the service. */
 private fun teamSession(ctx: Context): TeamSession {
   val prefs = ctx.getSharedPreferences("prefs", Context.MODE_PRIVATE)
-  val accounts = AccountStore(prefs)
+  val accounts = AccountRuntime.session(ctx)
   val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   val session = TeamSession(
     HttpTeamTransport(trailClient(prefs, quiet = true)), SharedPrefs(prefs), ctx.filesDir.path, TrackLibrary.get(ctx), AndroidTeamEffects(ctx),
-    account = accounts::get, battery = ctx::battery, scope = scope,
+    account = { accounts.account.value }, battery = ctx::battery, scope = scope,
   )
   val main = Handler(Looper.getMainLooper())
   val cm = ctx.getSystemService(ConnectivityManager::class.java)
