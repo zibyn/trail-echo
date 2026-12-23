@@ -8,6 +8,10 @@ on:
 jobs:
   android:
     runs-on: ubuntu-latest
+    env:
+      # Public build parameters only; no server secrets reach the APK.
+      POLARIS_ISSUER: ${{ vars.POLARIS_ISSUER }}
+      POLARIS_CLIENT_ID: ${{ vars.POLARIS_CLIENT_ID }}
     steps:
       - uses: actions/checkout@v4
         with:

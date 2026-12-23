@@ -40,7 +40,6 @@ components:
       enum:
         - invalid_request      # body or parameters don't parse
         - internal             # server-side failure; details only in the server log
-        - rate_limited         # login tries only
         - client_outdated
         - invalid_region
         - region_too_large
@@ -50,10 +49,6 @@ components:
         - unauthorized         # no, unknown or logged-out bearer token
         - account_deleted      # verified token belongs to a deleted account generation; stop and sign in again
         - reauth_required      # a fresh Polaris login after deletion is needed to open the account
-        - invalid_phone        # not an 11-digit +86 mobile number
-        - wrong_code           # the SMS code doesn't match, or has expired
-        - sms_too_frequent     # this number was sent too many codes; wait before asking again
-        - sms_unavailable      # the SMS provider failed or isn't configured
         - team_not_found       # no active team has this code, or the caller isn't a member of this team
         - not_initiator        # only the 发起人 may end the trip or set the 队伍轨迹
         - team_ended           # the trip was ended: no more positions or sharing
@@ -68,22 +63,6 @@ components:
         minClientVersion: {type: integer, description: set when error is client_outdated}
         maxAreaKm2: {type: integer, description: set when error is region_too_large}
         quotaBytes: {type: integer, format: int64, description: set when error is photo_quota_exceeded}
-    CodeRequest:
-      type: object
-      required: [phone]
-      properties:
-        phone: {type: string, description: '11-digit mainland mobile number, no +86'}
-    LoginRequest:
-      type: object
-      required: [phone, code]
-      properties:
-        phone: {type: string}
-        code: {type: string, description: the code from the SMS}
-    Login:
-      type: object
-      required: [token]
-      properties:
-        token: {type: string, description: 'bearer token; the app keeps it encrypted and sends it until logout'}
     Me:
       type: object
       required: [id, nickname]
@@ -501,9 +480,6 @@ components:
         lat: {type: number, format: double}
         detail: {type: string, description: 'where it is, e.g. 陕西省 宝鸡市, to tell same-named places apart'}
   responses:
-    RateLimited:
-      description: Too many login tries for this number within the hour (rate_limited).
-      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     ClientOutdated:
       description: Client older than minClientVersion (client_outdated); the app shows "update required" on this online feature.
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
@@ -511,10 +487,7 @@ components:
       description: Server-side failure (internal).
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     Unauthorized:
-      description: No, unknown or logged-out bearer token (unauthorized); the app logs out locally.
-      content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
-    SmsUnavailable:
-      description: The SMS provider failed or isn't configured (sms_unavailable).
+      description: No, unknown or logged-out bearer token (unauthorized); the app stops using it.
       content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}
     TeamNotFound:
       description: No such team, or the caller isn't in it (team_not_found).
@@ -723,53 +696,6 @@ paths:
         '426': {$ref: '#/components/responses/ClientOutdated'}
         '503': {$ref: '#/components/responses/DataUnavailable'}
         '500': {$ref: '#/components/responses/Internal'}
-  /auth/code:
-    post:
-      operationId: postAuthCode
-      summary: Disabled; Polaris is the only login path (was a +86 SMS code request)
-      description: Always answers 401 unauthorized without calling any SMS provider or storing anything.
-      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
-      requestBody:
-        required: true
-        content: {application/json: {schema: {$ref: '#/components/schemas/CodeRequest'}}}
-      responses:
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '204': {description: Sent}
-        '400': {description: 'invalid_request or invalid_phone', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
-        '429': {description: sms_too_frequent, content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
-        '426': {$ref: '#/components/responses/ClientOutdated'}
-        '503': {$ref: '#/components/responses/SmsUnavailable'}
-        '500': {$ref: '#/components/responses/Internal'}
-  /auth/login:
-    post:
-      operationId: postAuthLogin
-      summary: Disabled; Polaris is the only login path (was code login)
-      description: Always answers 401 unauthorized without checking codes or issuing any Trail Echo token.
-      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
-      requestBody:
-        required: true
-        content: {application/json: {schema: {$ref: '#/components/schemas/LoginRequest'}}}
-      responses:
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '200': {description: Logged in, content: {application/json: {schema: {$ref: '#/components/schemas/Login'}}}}
-        '400': {description: 'invalid_request, invalid_phone or wrong_code', content: {application/json: {schema: {$ref: '#/components/schemas/Error'}}}}
-        '429': {$ref: '#/components/responses/RateLimited'}
-        '426': {$ref: '#/components/responses/ClientOutdated'}
-        '503': {$ref: '#/components/responses/SmsUnavailable'}
-        '500': {$ref: '#/components/responses/Internal'}
-  /auth/logout:
-    post:
-      operationId: postAuthLogout
-      summary: Disabled; Polaris is the only login path (was Trail Echo token logout)
-      description: Always answers 401 unauthorized and changes nothing.
-      security: [{bearerAuth: []}]
-      parameters: [{$ref: '#/components/parameters/DeviceId'}, {$ref: '#/components/parameters/ClientVersion'}]
-      responses:
-        '204': {description: Logged out}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '503': {$ref: '#/components/responses/DataUnavailable'}
-        '426': {$ref: '#/components/responses/ClientOutdated'}
-        '500': {$ref: '#/components/responses/Internal'}
   /me:
     post:
       operationId: postMe
@@ -804,7 +730,7 @@ paths:
       operationId: deleteMe
       summary: 注销山应账号 (spec §2.12); keeps the Polaris identity and local data
       description: |
-        Deletes everything the server holds of the caller in Trail Echo: account and sessions, synced tracks, 标注组, 标注 and
+        Deletes everything the server holds of the caller in Trail Echo: account, synced tracks, 标注组, 标注 and
         photos, 公开轨迹, team memberships and positions, and their 队伍对话 media. Their messages stay in the teams'
         对话 as 已注销用户, content removed. The phone keeps its local data; the Polaris User is not deleted.
         Media removal is retried on a repeated DELETE when a file could not be removed; otherwise old authorizations

@@ -1,8 +1,8 @@
 # 存量账号迁移（Polaris）
 
-`migrate-polaris` 把旧库中经人工核准的真实账号一次性绑定到 Polaris 的 `(issuer, sub)` 上，保留原数值 ID、资料和全部云数据。它只填 `users.polaris_issuer` / `users.polaris_sub` 两个可空列，不删除、不覆盖原资料，也不修改轨迹、标注、照片、队伍或旧 `sessions`。
+`migrate-polaris` 把旧库中经人工核准的真实账号一次性绑定到 Polaris 的 `(issuer, sub)` 上，保留原数值 ID、资料和全部云数据。它只填 `users.polaris_issuer` / `users.polaris_sub` 两个可空列，不删除、不覆盖原资料，也不修改轨迹、标注、照片、队伍或旧 `sessions`。核对通过并完成备份后，另用显式的 `finalize` 收尾步骤撤销旧会话、归档并移除旧手机号、收紧身份约束。
 
-工具是独立命令（`server/cmd/migrate-polaris/`），不在线上 API 镜像里（`server/Dockerfile` 不复制 `cmd/`），也**不**把临时 M2M 凭据交给线上 API。只对合成数据和可丢弃实例演练；真实环境按 08 的切换顺序执行。
+工具是独立命令（`server/cmd/migrate-polaris/`），不在线上 API 镜像里（`server/Dockerfile` 不复制 `cmd/`），也**不**把临时 M2M 凭据交给线上 API。只对合成数据和可丢弃实例演练；真实环境按 [deploy/README.md](README.md#从旧认证切换到-polaris08-切换顺序) 的 08 切换顺序执行。
 
 ## 必需参数（只经环境注入）
 
@@ -13,7 +13,8 @@
 | `TEST_LOGINS` | plan/apply/check | 历史测试号清单，格式与部署一致：`phone:code,...`（码只忽略，不输出）。若某环境历史上从未配过测试号，也必须显式设成空值 `TEST_LOGINS=`。**未设置**视为缺少材料。 |
 | `POLARIS_APPROVALS` | plan/apply/check | 独立核准的真实账号清单文件路径（见下）。 |
 | `POLARIS_MANAGEMENT_CLIENT_ID` | apply | 临时 M2M Application 的 client id。 |
-| `POLARIS_MANAGEMENT_CLIENT_SECRET` | apply | 同一 Application 的 secret。plan/check 不需要，也不会读取。 |
+| `POLARIS_MANAGEMENT_CLIENT_SECRET` | apply | 同一 Application 的 secret。plan/check/finalize 不需要，也不会读取。 |
+| `POLARIS_BACKUP_FILE` | finalize | 核对完成后、收尾前备份的 `.dump` 文件路径，必须存在且非空；缺失或为空时 finalize 拒绝执行。 |
 
 管理端授权只通过环境注入，不能进命令行参数、仓库、镜像、APK 或线上 API 的 compose 环境。报告、日志和提交里只出现旧 ID、脱敏号码（如 `138****8000`）和统计，不出现明文号码、密钥或令牌；`migrate-polaris` 的错误输出也会把号码脱敏，不打印 Management API 响应正文。
 
@@ -49,13 +50,14 @@ old_id,phone,sub
 go run ./cmd/migrate-polaris plan
 go run ./cmd/migrate-polaris apply
 go run ./cmd/migrate-polaris check
+POLARIS_BACKUP_FILE=/path/to/stars-YYYY-MM-DD.dump go run ./cmd/migrate-polaris finalize
 ```
 
 输出是一个 JSON 报告到 stdout；错误只写 stderr（已脱敏）。退出码：
 
-- `0`：命令完成且通过（plan 完成盘点；apply 无冲突/可重试项；check `ok=true`）。
-- `1`：apply 有隔离冲突、可重试项或清单问题；或 check 未通过（`ok=false`，`loginGate="closed"`）。
-- `2`：配置、材料缺失或致命错误（未写入业务数据，未调用写接口）。
+- `0`：命令完成且通过（plan 完成盘点；apply 无冲突/可重试项；check `ok=true`；finalize 完成收尾）。
+- `1`：apply 有隔离冲突、可重试项或清单问题；check 未通过（`ok=false`，`loginGate="closed"`）；或 finalize 因核对未通过而拒绝写入。
+- `2`：配置、材料缺失、备份文件缺失/为空或致命错误（未写入业务数据，未调用写接口）。
 
 ### plan（默认只读）
 
@@ -87,6 +89,20 @@ go run ./cmd/migrate-polaris check
 
 明确隔离的测试号算已处置（`test`），不要求也不允许绑定到 Polaris；若测试号已被绑定则按冲突拒绝。
 
+### finalize（核对与备份后的显式收尾）
+
+`finalize` 必须同时满足：`POLARIS_BACKUP_FILE` 指向非空备份文件，且按当前材料重跑 `check` 退出 0、`loginGate="open"`。任一条件不满足时退出非零、不修改数据、不创建归档表。不得在核对通过和备份试恢复之前运行。
+
+成功时在一个事务里（`LOCK TABLE users IN EXCLUSIVE MODE`）：
+
+1. 再次确认未绑定账号数等于 `check` 中已明确分类的测试号数量，防止核对后并发开通；
+2. 创建 `polaris_legacy_phones (old_id, phone, archived_at)`，把 `users.phone` 的旧号码写入归档，再把 `users.phone` 置空（不删除 `users` 行、昵称、头像、绑定或业务数据）；
+3. 若旧 `sessions` 表存在，统计并按 `DROP TABLE sessions` 撤销旧会话和旧认证入口；
+4. 添加约束 `users_polaris_identity_required`（`CHECK` 要求 issuer/sub 非空且非空白，`NOT VALID`）：新写入或更新必须带完整 Polaris 身份，已存在的隔离测试号行保持原样、可恢复。隔离项和 `polaris_migration_items` 不被删除；
+5. 输出 `command:"finalize"`、`backupConfirmed`、`checkOk`、`loginGate`、`archivedPhones`、`revokedSessions`、`droppedSessionsTable`、`constraintAdded`、`remainingUnbound`；不含明文手机号。
+
+`finalize` 可重复运行：已归档号码不会重复计数，旧表已删则跳过，约束已存在则跳过；归档表存在后，后续 `plan`/`check` 会用归档号码继续核对。全新数据库没有 `sessions` 表，服务启动 schema 不会重建它，也不会自动执行收尾。
+
 ## 失败状态与隔离记录
 
 隔离记录保存在旧库的 `polaris_migration_items` 表（仅 `apply` 创建）：
@@ -114,7 +130,8 @@ FROM polaris_migration_items ORDER BY old_id;
 
 ## 恢复办法
 
-- **原始数据**：工具只填两个身份列；昵称、头像、轨迹、标注组、标注、照片、公开状态、队伍归属和旧 `phone` 都不动，隔离项原行也不动。全量回退用 `deploy/README.md` 的备份/恢复（切换前先 `scripts/backup-db.sh` 并试恢复）；媒体目录 `deploy/images/` 一并备份。
+- **原始数据**：`plan`/`apply`/`check` 阶段工具只填两个身份列，昵称、头像、轨迹、标注组、标注、照片、公开状态、队伍归属和旧 `phone` 都不动，隔离项原行也不动；`finalize` 只把旧 `phone` 归档后置空并删除旧 `sessions`。全量回退用 `deploy/README.md` 的备份/恢复（切换前先 `scripts/backup-db.sh` 并试恢复）；媒体目录 `deploy/images/` 一并备份。
+- **恢复旧手机号归档**：仅在受控复核时按旧 ID 恢复，例如 `UPDATE users u SET phone = l.phone FROM polaris_legacy_phones l WHERE u.id = l.old_id AND u.phone IS NULL;`。归档表不随 `users` 删除而级联，保留可追溯性。
 - **解除工具写入的绑定**（仅在开放新登录前、按隔离记录人工执行）：
 
 ```sql
@@ -128,7 +145,7 @@ WHERE status = 'bound';
 
   Polaris 侧已创建的用户不会由工具自动删除；需要时由管理员在 Polaris 管理端人工清理，先核对 `sub` 再操作。
 - **复核隔离项**：人工核对并更新核准清单后，删除该条隔离记录让 `apply` 重新评估（例如 `DELETE FROM polaris_migration_items WHERE old_id = <id> AND status = 'isolated';`），再跑 `apply` 与 `check`。`state_mismatch` 表示状态表与 `users` 不一致，先按备份/记录核对，不要强行改绑定。
-- 旧 `sessions` 表保持原样，供 08 在核对后统一撤销；本工具不读取、不签发、不重放旧令牌。
+- `plan`/`apply`/`check` 阶段旧 `sessions` 表保持原样，供 08 在核对、备份后由 `finalize` 统一撤销；工具不读取、不签发、不重放旧令牌。全新库无需该表。
 
 ## 临时 M2M 权限的创建与撤销（供 08）
 
@@ -166,7 +183,7 @@ curl -X DELETE "$ISSUER/v1/management/apis/urn:polaris:management-api/roles/migr
   -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN"
 ```
 
-随后从迁移机和配置中清除 client id/secret 与 `POLARIS_APPROVALS`（清单另行受控归档）。08 在核对完成、`check` 退出 0 后再开放新登录并设置 `MIN_CLIENT_VERSION`。
+随后从迁移机和配置中清除 client id/secret 与 `POLARIS_APPROVALS`（清单另行受控归档）。08 在核对完成、`check` 退出 0 并备份后，按 [deploy/README.md](README.md#从旧认证切换到-polaris08-切换顺序) 确认为回调生效、执行 `finalize`、设置 `MIN_CLIENT_VERSION` 后再开放新登录。
 
 ## 03 验收演练顺序（合成数据）
 
@@ -176,7 +193,7 @@ curl -X DELETE "$ISSUER/v1/management/apis/urn:polaris:management-api/roles/migr
 4. `apply`：确认只传 `identifier`、号码为 `+86…`、测试号未登记 Polaris、冲突全部隔离、原业务数据未变。
 5. 模拟超时/429/断连和“远端已创建、本地未写入”后重跑 `apply`，确认续跑与恢复且不新建第二份。
 6. 再执行一次 `apply`，确认 `added=0`、`rebound=0`；执行 `check`，确认总数守恒、逐项结论正确且退出 0（`loginGate="open"`）。
-7. 引入冲突后确认 `check` 退出非零，旧数据仍可经原绑定/原始行恢复；撤销临时 M2M 权限并清除秘密。
+7. 引入冲突后确认 `check` 退出非零，旧数据仍可经原绑定/原始行恢复；撤销临时 M2M 权限并清除秘密。`finalize` 属于 08 的切换步骤，不在 03 演练里提前执行。
 
 ## 07 删除通知运维（Polaris `user.deleted`）
 

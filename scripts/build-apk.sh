@@ -234,9 +234,20 @@ printf '  %s环境地址%s %s[Enter 用 %s]%s ' "$BOLD" "$RESET" "$DIM" "$DEFAUL
 read -r API_URL || true
 API_URL=${API_URL:-$DEFAULT_API_URL}
 [[ -z "$(git -C "$REPO" status --porcelain app)" ]] || warn "app/ 有未提交的改动，会一起打进 APK"
+POLARIS_ISSUER=${POLARIS_ISSUER:-}
+POLARIS_CLIENT_ID=${POLARIS_CLIENT_ID:-}
+if [[ -z "$POLARIS_ISSUER" ]]; then
+  printf '  %sPolaris issuer%s ' "$BOLD" "$RESET"; read -r POLARIS_ISSUER || true
+fi
+if [[ -z "$POLARIS_CLIENT_ID" ]]; then
+  printf '  %sPolaris native public client ID%s ' "$BOLD" "$RESET"; read -r POLARIS_CLIENT_ID || true
+fi
+[[ -n "$POLARIS_ISSUER" && -n "$POLARIS_CLIENT_ID" ]] || { warn "缺少公开构建参数 POLARIS_ISSUER / POLARIS_CLIENT_ID"; exit 1; }
 say "地址：$API_URL"
+say "Polaris：$POLARIS_ISSUER · $POLARIS_CLIENT_ID（公开标识，不含任何秘密）"
 confirm "开始构建？" || { warn "已取消"; exit 1; }
-"$REPO/gradlew" -p "$REPO" :app:assembleRelease -PstarsApiUrl="$API_URL"
+"$REPO/gradlew" -p "$REPO" :app:assembleRelease -PstarsApiUrl="$API_URL" \
+  -PpolarisIssuer="$POLARIS_ISSUER" -PpolarisClientId="$POLARIS_CLIENT_ID"
 OUT=$REPO/build/trail-echo-$(git -C "$REPO" rev-parse --short HEAD).apk
 cp "$APK" "$OUT"
 say "✓ $OUT"
@@ -251,3 +262,4 @@ fi
 finish
 note "APK：$OUT"
 note "环境地址：$API_URL"
+note "Polaris：$POLARIS_ISSUER · $POLARIS_CLIENT_ID"

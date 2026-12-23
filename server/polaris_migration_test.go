@@ -47,7 +47,7 @@ type cliResult struct {
 var migrationReservedEnv = map[string]bool{
 	"DATABASE_URL": true, "POLARIS_ISSUER": true,
 	"POLARIS_MANAGEMENT_CLIENT_ID": true, "POLARIS_MANAGEMENT_CLIENT_SECRET": true,
-	"TEST_LOGINS": true, "POLARIS_APPROVALS": true,
+	"TEST_LOGINS": true, "POLARIS_APPROVALS": true, "POLARIS_BACKUP_FILE": true,
 }
 
 func migrationEnv(base map[string]string) []string {
@@ -94,12 +94,18 @@ func migrationDB(t *testing.T) *pgxpool.Pool {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
-	if _, err := db.Exec(ctx, `DROP TABLE IF EXISTS polaris_migration_items;
+	if _, err := db.Exec(ctx, `DROP TABLE IF EXISTS polaris_migration_items, polaris_legacy_phones;
 		DROP TABLE IF EXISTS polaris_webhook_events, pending_media_deletions, polaris_approved_sids, polaris_deletions, public_tracks, sync_photos, sync_waypoints, sync_groups, sync_tracks, team_tracks, team_messages, team_images, team_positions, team_members, teams, sessions, users CASCADE;
 		DROP SEQUENCE IF EXISTS sync_rev;`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(ctx, usersSchema+teamsSchema+syncSchema+publicTracksSchema); err != nil {
+	if _, err := db.Exec(ctx, usersSchema+teamsSchema+syncSchema+publicTracksSchema+`
+		-- The old database has legacy sessions; migration must keep them until explicit finalize.
+		CREATE TABLE IF NOT EXISTS sessions (
+			token_hash bytea PRIMARY KEY,
+			user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,
+			created_at timestamptz NOT NULL DEFAULT now()
+		);`); err != nil {
 		t.Fatal(err)
 	}
 	return db
@@ -1232,5 +1238,174 @@ func TestMigrationCLIApplyVerifiesIDPhoneAndExistingBinding(t *testing.T) {
 	}
 	if err := db.QueryRow(ctx, "SELECT phone FROM users WHERE id = 71").Scan(&phone71); err != nil || phone71 != "13800000071" {
 		t.Fatalf("original phone not preserved: %q %v", phone71, err)
+	}
+}
+
+type finalizeReportTest struct {
+	Command              string `json:"command"`
+	BackupConfirmed      bool   `json:"backupConfirmed"`
+	CheckOK              bool   `json:"checkOk"`
+	LoginGate            string `json:"loginGate"`
+	ArchivedPhones       int    `json:"archivedPhones"`
+	RevokedSessions      int    `json:"revokedSessions"`
+	DroppedSessionsTable bool   `json:"droppedSessionsTable"`
+	ConstraintAdded      bool   `json:"constraintAdded"`
+	RemainingUnbound     int    `json:"remainingUnbound"`
+}
+
+func TestMigrationCLIFinalizeRequiresBackupAndCleanCheck(t *testing.T) {
+	db := migrationDB(t)
+	ctx := context.Background()
+	f := newFakeManagement(t)
+	if _, err := db.Exec(ctx, `
+		INSERT INTO users (id, phone, nickname) VALUES (81, '13800000081', '未核准');
+		INSERT INTO sessions (token_hash, user_id) VALUES (decode('01','hex'), 81);`); err != nil {
+		t.Fatal(err)
+	}
+	approvals := writeApprovals(t)
+	env := migrationEnvFor(os.Getenv("TEST_DATABASE_URL"), f, approvals, "")
+	bin := migrationBinary(t)
+
+	// Missing backup confirmation is a configuration error and changes nothing.
+	if res := runMigration(t, bin, []string{"finalize"}, env); res.code != 2 {
+		t.Fatalf("finalize without backup exit %d, want 2\n%s", res.code, res.combined)
+	}
+	backup := filepath.Join(t.TempDir(), "backup.dump")
+	if err := os.WriteFile(backup, []byte("pg_dump-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env["POLARIS_BACKUP_FILE"] = backup
+	// Check is closed (unapproved account); finalize must refuse and keep legacy data.
+	res := runMigration(t, bin, []string{"finalize"}, env)
+	if res.code != 1 {
+		t.Fatalf("finalize with closed check exit %d, want 1\n%s", res.code, res.combined)
+	}
+	var rep finalizeReportTest
+	if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+		t.Fatalf("finalize output: %v\n%s", err, res.stdout)
+	}
+	if rep.Command != "finalize" || !rep.BackupConfirmed || rep.CheckOK || rep.LoginGate != "closed" {
+		t.Fatalf("finalize refusal: %+v", rep)
+	}
+	var phone string
+	if err := db.QueryRow(ctx, "SELECT phone FROM users WHERE id = 81").Scan(&phone); err != nil || phone != "13800000081" {
+		t.Fatalf("refused finalize changed phone: %q %v", phone, err)
+	}
+	var sessions int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM sessions").Scan(&sessions); err != nil || sessions != 1 {
+		t.Fatalf("refused finalize changed sessions: %d %v", sessions, err)
+	}
+	var archive bool
+	if err := db.QueryRow(ctx, "SELECT to_regclass('polaris_legacy_phones') IS NOT NULL").Scan(&archive); err != nil || archive {
+		t.Fatalf("refused finalize created archive: %v %v", archive, err)
+	}
+}
+
+func TestMigrationCLIFinalizeCleansUpAfterBackup(t *testing.T) {
+	db := migrationDB(t)
+	ctx := context.Background()
+	f := newFakeManagement(t)
+	if _, err := db.Exec(ctx, `
+		INSERT INTO users (id, phone, nickname, avatar) VALUES
+			(7, '13800000007', '老王', 'avatar-7'),
+			(8, '13900000008', '测试号', 'avatar-8');
+		INSERT INTO sessions (token_hash, user_id) VALUES (decode('01','hex'), 7), (decode('02','hex'), 8);`); err != nil {
+		t.Fatal(err)
+	}
+	approvals := writeApprovals(t, "7,13800000007,")
+	env := migrationEnvFor(os.Getenv("TEST_DATABASE_URL"), f, approvals, "13900000008:123456")
+	bin := migrationBinary(t)
+	if res := runMigration(t, bin, []string{"apply"}, env); res.code != 0 {
+		t.Fatalf("apply exit %d: %s", res.code, res.combined)
+	}
+	if res := runMigration(t, bin, []string{"check"}, env); res.code != 0 {
+		t.Fatalf("check exit %d: %s", res.code, res.combined)
+	}
+	backup := filepath.Join(t.TempDir(), "stars-backup.dump")
+	if err := os.WriteFile(backup, []byte("pg_dump-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env["POLARIS_BACKUP_FILE"] = backup
+	res := runMigration(t, bin, []string{"finalize"}, env)
+	if res.code != 0 {
+		t.Fatalf("finalize exit %d\nstdout: %s\nstderr: %s", res.code, res.stdout, res.stderr)
+	}
+	var rep finalizeReportTest
+	if err := json.Unmarshal([]byte(res.stdout), &rep); err != nil {
+		t.Fatalf("finalize output: %v\n%s", err, res.stdout)
+	}
+	if !rep.BackupConfirmed || !rep.CheckOK || rep.LoginGate != "open" || rep.ArchivedPhones != 2 ||
+		rep.RevokedSessions != 2 || !rep.DroppedSessionsTable || !rep.ConstraintAdded || rep.RemainingUnbound != 1 {
+		t.Fatalf("finalize report: %+v", rep)
+	}
+	for _, raw := range []string{"13800000007", "13900000008"} {
+		if strings.Contains(res.combined, raw) {
+			t.Errorf("finalize output leaked phone %q: %s", raw, res.combined)
+		}
+	}
+	var sessionsExists bool
+	if err := db.QueryRow(ctx, "SELECT to_regclass('sessions') IS NOT NULL").Scan(&sessionsExists); err != nil || sessionsExists {
+		t.Fatalf("sessions table remains: %v %v", sessionsExists, err)
+	}
+	var phone7, phone8 *string
+	if err := db.QueryRow(ctx, "SELECT phone FROM users WHERE id = 7").Scan(&phone7); err != nil || phone7 != nil {
+		t.Fatalf("user 7 phone not removed: %v %v", phone7, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT phone FROM users WHERE id = 8").Scan(&phone8); err != nil || phone8 != nil {
+		t.Fatalf("user 8 phone not removed: %v %v", phone8, err)
+	}
+	var archived7, archived8 string
+	if err := db.QueryRow(ctx, "SELECT phone FROM polaris_legacy_phones WHERE old_id = 7").Scan(&archived7); err != nil || archived7 != "13800000007" {
+		t.Fatalf("archived phone 7: %q %v", archived7, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT phone FROM polaris_legacy_phones WHERE old_id = 8").Scan(&archived8); err != nil || archived8 != "13900000008" {
+		t.Fatalf("archived phone 8: %q %v", archived8, err)
+	}
+	// Bound account, profile and isolated test account remain recoverable.
+	var sub string
+	var nick7, nick8, reason string
+	var avatar *string
+	if err := db.QueryRow(ctx, "SELECT polaris_sub FROM users WHERE id = 7").Scan(&sub); err != nil || sub == "" {
+		t.Fatalf("bound account lost: %q %v", sub, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT nickname, avatar FROM users WHERE id = 7").Scan(&nick7, &avatar); err != nil || nick7 != "老王" || avatar == nil || *avatar != "avatar-7" {
+		t.Fatalf("bound account profile changed: %q %v %v", nick7, avatar, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT nickname FROM users WHERE id = 8").Scan(&nick8); err != nil || nick8 != "测试号" {
+		t.Fatalf("isolated test account lost: %q %v", nick8, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT status, reason FROM polaris_migration_items WHERE old_id = 8").Scan(&nick8, &reason); err != nil || nick8 != "isolated" || reason != "test_account" {
+		t.Fatalf("isolated record lost: %q %q %v", nick8, reason, err)
+	}
+	// The tightened constraint rejects new identity-less rows while keeping existing isolated rows.
+	if _, err := db.Exec(ctx, "INSERT INTO users (nickname) VALUES ('无身份')"); err == nil {
+		t.Fatal("new account without Polaris identity accepted after finalize")
+	}
+	// Server startup schema remains safe after finalize: archive and constraint survive, no sessions recreated.
+	if _, err := db.Exec(ctx, usersSchema); err != nil {
+		t.Fatalf("usersSchema after finalize: %v", err)
+	}
+	var constraint bool
+	if err := db.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'users_polaris_identity_required' AND conrelid = 'users'::regclass)").Scan(&constraint); err != nil || !constraint {
+		t.Fatalf("identity constraint lost: %v %v", constraint, err)
+	}
+	if err := db.QueryRow(ctx, "SELECT to_regclass('sessions') IS NOT NULL").Scan(&sessionsExists); err != nil || sessionsExists {
+		t.Fatalf("startup recreated sessions: %v %v", sessionsExists, err)
+	}
+	// Check still passes after finalize by reading the archived phones; a second finalize is a no-op.
+	chkRes := runMigration(t, bin, []string{"check"}, env)
+	if chkRes.code != 0 {
+		t.Fatalf("check after finalize exit %d: %s", chkRes.code, chkRes.combined)
+	}
+	again := runMigration(t, bin, []string{"finalize"}, env)
+	if again.code != 0 {
+		t.Fatalf("second finalize exit %d: %s", again.code, again.combined)
+	}
+	rep = finalizeReportTest{}
+	if err := json.Unmarshal([]byte(again.stdout), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.ArchivedPhones != 0 || rep.RevokedSessions != 0 || rep.DroppedSessionsTable || rep.ConstraintAdded {
+		t.Fatalf("second finalize not a no-op: %+v", rep)
 	}
 }

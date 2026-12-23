@@ -1,20 +1,16 @@
 package main
 
-// 身份与账户: accounts are bound to verified Polaris subjects (polaris.go). The old SMS login,
-// Trail Echo tokens and sessions are disabled; only POST /v1/me provisions an account.
+// 身份与账户: accounts are bound to verified Polaris subjects (polaris.go). Polaris is the
+// only authentication authority; only POST /v1/me provisions a Trail Echo account.
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -54,11 +50,6 @@ DO $$ BEGIN
 		ALTER TABLE users ADD CONSTRAINT users_polaris_identity_key UNIQUE (polaris_issuer, polaris_sub);
 	END IF;
 END $$;
-CREATE TABLE IF NOT EXISTS sessions (
-	token_hash bytea PRIMARY KEY,
-	user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE,
-	created_at timestamptz NOT NULL DEFAULT now()
-);
 -- 注销账号 (07): the minimal subject -> deletion time association kept for re-login checks.
 CREATE TABLE IF NOT EXISTS polaris_deletions (
 	issuer text NOT NULL,
@@ -313,22 +304,6 @@ func (v *loginProofVerifier) verify(ctx context.Context, raw string, id polarisI
 	return at, nil
 }
 
-var (
-	oldAuthDisabled = api.UnauthorizedJSONResponse{Error: api.ErrorCodeUnauthorized}
-)
-
-func (s *server) PostAuthCode(context.Context, api.PostAuthCodeRequestObject) (api.PostAuthCodeResponseObject, error) {
-	return api.PostAuthCode401JSONResponse{UnauthorizedJSONResponse: oldAuthDisabled}, nil
-}
-
-func (s *server) PostAuthLogin(context.Context, api.PostAuthLoginRequestObject) (api.PostAuthLoginResponseObject, error) {
-	return api.PostAuthLogin401JSONResponse{UnauthorizedJSONResponse: oldAuthDisabled}, nil
-}
-
-func (s *server) PostAuthLogout(context.Context, api.PostAuthLogoutRequestObject) (api.PostAuthLogoutResponseObject, error) {
-	return api.PostAuthLogout401JSONResponse{UnauthorizedJSONResponse: oldAuthDisabled}, nil
-}
-
 func (s *server) PostMe(ctx context.Context, req api.PostMeRequestObject) (api.PostMeResponseObject, error) {
 	id := identityOf(ctx)
 	var proof *time.Time
@@ -478,61 +453,4 @@ func bearerToken(header string) (string, bool) {
 	}
 	raw = strings.TrimSpace(raw)
 	return raw, raw != ""
-}
-
-// aliyunSMS calls 号码认证 (Dypnsapi 2017-05-25) over its RPC API, signed with signature v1.
-type aliyunSMS struct {
-	endpoint           string // https://dypnsapi.aliyuncs.com
-	keyID, secret      string
-	signName, template string
-	client             *http.Client
-}
-
-func (a *aliyunSMS) configured() bool {
-	return a != nil && a.keyID != "" && a.secret != "" && a.signName != "" && a.template != ""
-}
-
-// call runs action and returns Aliyun's Code ("OK" on success), decoding the answer into out if given.
-func (a *aliyunSMS) call(ctx context.Context, action string, params url.Values, out any) (string, error) {
-	nonce := make([]byte, 16)
-	rand.Read(nonce)
-	q := url.Values{
-		"Action": {action}, "Version": {"2017-05-25"}, "Format": {"JSON"}, "AccessKeyId": {a.keyID},
-		"SignatureMethod": {"HMAC-SHA1"}, "SignatureVersion": {"1.0"}, "SignatureNonce": {fmt.Sprintf("%x", nonce)},
-		"Timestamp": {time.Now().UTC().Format("2006-01-02T15:04:05Z")},
-	}
-	for k, v := range params {
-		q[k] = v
-	}
-	q.Set("Signature", aliyunSign("POST", q, a.secret))
-	r, err := http.NewRequestWithContext(ctx, "POST", a.endpoint, strings.NewReader(q.Encode()))
-	if err != nil {
-		return "", err
-	}
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res, err := a.client.Do(r)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-	var body json.RawMessage
-	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
-		return "", fmt.Errorf("%s: %d %w", action, res.StatusCode, err)
-	}
-	var c struct{ Code string }
-	json.Unmarshal(body, &c)
-	if out != nil {
-		json.Unmarshal(body, out)
-	}
-	return c.Code, nil
-}
-
-// aliyunSign is the RPC signature v1: HMAC-SHA1 over the method and the sorted, percent-encoded parameters.
-func aliyunSign(method string, q url.Values, secret string) string {
-	// url.Values.Encode sorts by key; Aliyun wants spaces as %20, not +.
-	enc := func(s string) string { return strings.ReplaceAll(url.QueryEscape(s), "+", "%20") }
-	canon := strings.ReplaceAll(q.Encode(), "+", "%20")
-	mac := hmac.New(sha1.New, []byte(secret+"&"))
-	mac.Write([]byte(method + "&" + enc("/") + "&" + enc(canon)))
-	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }

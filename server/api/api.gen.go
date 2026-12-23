@@ -53,22 +53,17 @@ const (
 	ErrorCodeDataUnavailable    ErrorCode = "data_unavailable"
 	ErrorCodeImageNotFound      ErrorCode = "image_not_found"
 	ErrorCodeInternal           ErrorCode = "internal"
-	ErrorCodeInvalidPhone       ErrorCode = "invalid_phone"
 	ErrorCodeInvalidRegion      ErrorCode = "invalid_region"
 	ErrorCodeInvalidRequest     ErrorCode = "invalid_request"
 	ErrorCodeNoTeamTrack        ErrorCode = "no_team_track"
 	ErrorCodeNotInitiator       ErrorCode = "not_initiator"
 	ErrorCodePhotoQuotaExceeded ErrorCode = "photo_quota_exceeded"
-	ErrorCodeRateLimited        ErrorCode = "rate_limited"
 	ErrorCodeReauthRequired     ErrorCode = "reauth_required"
 	ErrorCodeRegionTooLarge     ErrorCode = "region_too_large"
 	ErrorCodeRegionUnsupported  ErrorCode = "region_unsupported"
-	ErrorCodeSmsTooFrequent     ErrorCode = "sms_too_frequent"
-	ErrorCodeSmsUnavailable     ErrorCode = "sms_unavailable"
 	ErrorCodeTeamEnded          ErrorCode = "team_ended"
 	ErrorCodeTeamNotFound       ErrorCode = "team_not_found"
 	ErrorCodeUnauthorized       ErrorCode = "unauthorized"
-	ErrorCodeWrongCode          ErrorCode = "wrong_code"
 )
 
 // Valid indicates whether the value is a known member of the ErrorCode enum.
@@ -86,8 +81,6 @@ func (e ErrorCode) Valid() bool {
 		return true
 	case ErrorCodeInternal:
 		return true
-	case ErrorCodeInvalidPhone:
-		return true
 	case ErrorCodeInvalidRegion:
 		return true
 	case ErrorCodeInvalidRequest:
@@ -98,25 +91,17 @@ func (e ErrorCode) Valid() bool {
 		return true
 	case ErrorCodePhotoQuotaExceeded:
 		return true
-	case ErrorCodeRateLimited:
-		return true
 	case ErrorCodeReauthRequired:
 		return true
 	case ErrorCodeRegionTooLarge:
 		return true
 	case ErrorCodeRegionUnsupported:
 		return true
-	case ErrorCodeSmsTooFrequent:
-		return true
-	case ErrorCodeSmsUnavailable:
-		return true
 	case ErrorCodeTeamEnded:
 		return true
 	case ErrorCodeTeamNotFound:
 		return true
 	case ErrorCodeUnauthorized:
-		return true
-	case ErrorCodeWrongCode:
 		return true
 	default:
 		return false
@@ -438,12 +423,6 @@ func (e GetTiandituTileParamsLayer) Valid() bool {
 	}
 }
 
-// CodeRequest defines model for CodeRequest.
-type CodeRequest struct {
-	// Phone 11-digit mainland mobile number, no +86
-	Phone string `json:"phone"`
-}
-
 // DataVersion defines model for DataVersion.
 type DataVersion struct {
 	Version string `json:"version"`
@@ -502,19 +481,6 @@ type Image struct {
 // JoinRequest defines model for JoinRequest.
 type JoinRequest struct {
 	Code string `json:"code"`
-}
-
-// Login defines model for Login.
-type Login struct {
-	// Token bearer token; the app keeps it encrypted and sends it until logout
-	Token string `json:"token"`
-}
-
-// LoginRequest defines model for LoginRequest.
-type LoginRequest struct {
-	// Code the code from the SMS
-	Code  string `json:"code"`
-	Phone string `json:"phone"`
 }
 
 // Me defines model for Me.
@@ -1071,12 +1037,6 @@ type DataUnavailable = Error
 // Internal defines model for Internal.
 type Internal = Error
 
-// RateLimited defines model for RateLimited.
-type RateLimited = Error
-
-// SmsUnavailable defines model for SmsUnavailable.
-type SmsUnavailable = Error
-
 // TeamNotFound defines model for TeamNotFound.
 type TeamNotFound = Error
 
@@ -1088,24 +1048,6 @@ type bearerAuthContextKey string
 
 // polarisWebhookContextKey is the context key for polarisWebhook security scheme
 type polarisWebhookContextKey string
-
-// PostAuthCodeParams defines parameters for PostAuthCode.
-type PostAuthCodeParams struct {
-	XDeviceId      *DeviceId      `json:"X-Device-Id,omitempty"`
-	XClientVersion *ClientVersion `json:"X-Client-Version,omitempty"`
-}
-
-// PostAuthLoginParams defines parameters for PostAuthLogin.
-type PostAuthLoginParams struct {
-	XDeviceId      *DeviceId      `json:"X-Device-Id,omitempty"`
-	XClientVersion *ClientVersion `json:"X-Client-Version,omitempty"`
-}
-
-// PostAuthLogoutParams defines parameters for PostAuthLogout.
-type PostAuthLogoutParams struct {
-	XDeviceId      *DeviceId      `json:"X-Device-Id,omitempty"`
-	XClientVersion *ClientVersion `json:"X-Client-Version,omitempty"`
-}
 
 // GetAvatarParams defines parameters for GetAvatar.
 type GetAvatarParams struct {
@@ -1364,12 +1306,6 @@ type PostPolarisWebhookParams struct {
 	XClientVersion *ClientVersion `json:"X-Client-Version,omitempty"`
 }
 
-// PostAuthCodeJSONRequestBody defines body for PostAuthCode for application/json ContentType.
-type PostAuthCodeJSONRequestBody = CodeRequest
-
-// PostAuthLoginJSONRequestBody defines body for PostAuthLogin for application/json ContentType.
-type PostAuthLoginJSONRequestBody = LoginRequest
-
 // PutMeNicknameJSONRequestBody defines body for PutMeNickname for application/json ContentType.
 type PutMeNicknameJSONRequestBody = NicknameRequest
 
@@ -1399,15 +1335,6 @@ type PutTeamTrackJSONRequestBody = TeamTrackRequest
 
 // ServerInterface represents all server handlers.
 type ServerInterface interface {
-	// PostAuthCode Disabled; Polaris is the only login path (was a +86 SMS code request)
-	// (POST /auth/code)
-	PostAuthCode(w http.ResponseWriter, r *http.Request, params PostAuthCodeParams)
-	// PostAuthLogin Disabled; Polaris is the only login path (was code login)
-	// (POST /auth/login)
-	PostAuthLogin(w http.ResponseWriter, r *http.Request, params PostAuthLoginParams)
-	// PostAuthLogout Disabled; Polaris is the only login path (was Trail Echo token logout)
-	// (POST /auth/logout)
-	PostAuthLogout(w http.ResponseWriter, r *http.Request, params PostAuthLogoutParams)
 	// GetAvatar A 头像, to any logged-in caller
 	// (GET /avatars/{avatar})
 	GetAvatar(w http.ResponseWriter, r *http.Request, avatar string, params GetAvatarParams)
@@ -1532,192 +1459,6 @@ type ServerInterfaceWrapper struct {
 }
 
 type MiddlewareFunc func(http.Handler) http.Handler
-
-// PostAuthCode operation middleware
-func (siw *ServerInterfaceWrapper) PostAuthCode(w http.ResponseWriter, r *http.Request) {
-
-	var err error
-	_ = err
-
-	// Parameter object where we will unmarshal all parameters from the context
-	var params PostAuthCodeParams
-
-	headers := r.Header
-
-	// ------------- Optional header parameter "X-Device-Id" -------------
-	if valueList, found := headers[http.CanonicalHeaderKey("X-Device-Id")]; found {
-		var XDeviceId DeviceId
-		n := len(valueList)
-		if n != 1 {
-			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Device-Id", Count: n})
-			return
-		}
-
-		err = runtime.BindStyledParameterWithOptions("simple", "X-Device-Id", valueList[0], &XDeviceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
-		if err != nil {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Device-Id", Err: err})
-			return
-		}
-
-		params.XDeviceId = &XDeviceId
-
-	}
-
-	// ------------- Optional header parameter "X-Client-Version" -------------
-	if valueList, found := headers[http.CanonicalHeaderKey("X-Client-Version")]; found {
-		var XClientVersion ClientVersion
-		n := len(valueList)
-		if n != 1 {
-			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Client-Version", Count: n})
-			return
-		}
-
-		err = runtime.BindStyledParameterWithOptions("simple", "X-Client-Version", valueList[0], &XClientVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""})
-		if err != nil {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Client-Version", Err: err})
-			return
-		}
-
-		params.XClientVersion = &XClientVersion
-
-	}
-
-	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.PostAuthCode(w, r, params)
-	}))
-
-	for _, middleware := range siw.HandlerMiddlewares {
-		handler = middleware(handler)
-	}
-
-	handler.ServeHTTP(w, r)
-}
-
-// PostAuthLogin operation middleware
-func (siw *ServerInterfaceWrapper) PostAuthLogin(w http.ResponseWriter, r *http.Request) {
-
-	var err error
-	_ = err
-
-	// Parameter object where we will unmarshal all parameters from the context
-	var params PostAuthLoginParams
-
-	headers := r.Header
-
-	// ------------- Optional header parameter "X-Device-Id" -------------
-	if valueList, found := headers[http.CanonicalHeaderKey("X-Device-Id")]; found {
-		var XDeviceId DeviceId
-		n := len(valueList)
-		if n != 1 {
-			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Device-Id", Count: n})
-			return
-		}
-
-		err = runtime.BindStyledParameterWithOptions("simple", "X-Device-Id", valueList[0], &XDeviceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
-		if err != nil {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Device-Id", Err: err})
-			return
-		}
-
-		params.XDeviceId = &XDeviceId
-
-	}
-
-	// ------------- Optional header parameter "X-Client-Version" -------------
-	if valueList, found := headers[http.CanonicalHeaderKey("X-Client-Version")]; found {
-		var XClientVersion ClientVersion
-		n := len(valueList)
-		if n != 1 {
-			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Client-Version", Count: n})
-			return
-		}
-
-		err = runtime.BindStyledParameterWithOptions("simple", "X-Client-Version", valueList[0], &XClientVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""})
-		if err != nil {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Client-Version", Err: err})
-			return
-		}
-
-		params.XClientVersion = &XClientVersion
-
-	}
-
-	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.PostAuthLogin(w, r, params)
-	}))
-
-	for _, middleware := range siw.HandlerMiddlewares {
-		handler = middleware(handler)
-	}
-
-	handler.ServeHTTP(w, r)
-}
-
-// PostAuthLogout operation middleware
-func (siw *ServerInterfaceWrapper) PostAuthLogout(w http.ResponseWriter, r *http.Request) {
-
-	var err error
-	_ = err
-
-	ctx := r.Context()
-
-	ctx = context.WithValue(ctx, BearerAuthScopes, []string{})
-
-	r = r.WithContext(ctx)
-
-	// Parameter object where we will unmarshal all parameters from the context
-	var params PostAuthLogoutParams
-
-	headers := r.Header
-
-	// ------------- Optional header parameter "X-Device-Id" -------------
-	if valueList, found := headers[http.CanonicalHeaderKey("X-Device-Id")]; found {
-		var XDeviceId DeviceId
-		n := len(valueList)
-		if n != 1 {
-			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Device-Id", Count: n})
-			return
-		}
-
-		err = runtime.BindStyledParameterWithOptions("simple", "X-Device-Id", valueList[0], &XDeviceId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
-		if err != nil {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Device-Id", Err: err})
-			return
-		}
-
-		params.XDeviceId = &XDeviceId
-
-	}
-
-	// ------------- Optional header parameter "X-Client-Version" -------------
-	if valueList, found := headers[http.CanonicalHeaderKey("X-Client-Version")]; found {
-		var XClientVersion ClientVersion
-		n := len(valueList)
-		if n != 1 {
-			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Client-Version", Count: n})
-			return
-		}
-
-		err = runtime.BindStyledParameterWithOptions("simple", "X-Client-Version", valueList[0], &XClientVersion, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""})
-		if err != nil {
-			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Client-Version", Err: err})
-			return
-		}
-
-		params.XClientVersion = &XClientVersion
-
-	}
-
-	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.PostAuthLogout(w, r, params)
-	}))
-
-	for _, middleware := range siw.HandlerMiddlewares {
-		handler = middleware(handler)
-	}
-
-	handler.ServeHTTP(w, r)
-}
 
 // GetAvatar operation middleware
 func (siw *ServerInterfaceWrapper) GetAvatar(w http.ResponseWriter, r *http.Request) {
@@ -4694,9 +4435,6 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/tiles/public-tracks/{z}/{x}/{y}", wrapper.GetPublicTracksTile)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/weather", wrapper.GetWeather)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/search", wrapper.GetSearch)
-	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/auth/code", wrapper.PostAuthCode)
-	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/auth/login", wrapper.PostAuthLogin)
-	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/auth/logout", wrapper.PostAuthLogout)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/me", wrapper.DeleteMe)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/me", wrapper.GetMe)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/me", wrapper.PostMe)
@@ -4734,293 +4472,9 @@ type DataUnavailableJSONResponse Error
 
 type InternalJSONResponse Error
 
-type RateLimitedJSONResponse Error
-
-type SmsUnavailableJSONResponse Error
-
 type TeamNotFoundJSONResponse Error
 
 type UnauthorizedJSONResponse Error
-
-type PostAuthCodeRequestObject struct {
-	Params PostAuthCodeParams
-	Body   *PostAuthCodeJSONRequestBody
-}
-
-type PostAuthCodeResponseObject interface {
-	VisitPostAuthCodeResponse(w http.ResponseWriter) error
-}
-
-type PostAuthCode204Response struct {
-}
-
-func (response PostAuthCode204Response) VisitPostAuthCodeResponse(w http.ResponseWriter) error {
-	w.WriteHeader(204)
-	return nil
-}
-
-type PostAuthCode400JSONResponse Error
-
-func (response PostAuthCode400JSONResponse) VisitPostAuthCodeResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(400)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthCode401JSONResponse struct{ UnauthorizedJSONResponse }
-
-func (response PostAuthCode401JSONResponse) VisitPostAuthCodeResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(401)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthCode426JSONResponse struct{ ClientOutdatedJSONResponse }
-
-func (response PostAuthCode426JSONResponse) VisitPostAuthCodeResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(426)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthCode429JSONResponse Error
-
-func (response PostAuthCode429JSONResponse) VisitPostAuthCodeResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(429)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthCode500JSONResponse struct{ InternalJSONResponse }
-
-func (response PostAuthCode500JSONResponse) VisitPostAuthCodeResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(500)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthCode503JSONResponse struct{ SmsUnavailableJSONResponse }
-
-func (response PostAuthCode503JSONResponse) VisitPostAuthCodeResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(503)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLoginRequestObject struct {
-	Params PostAuthLoginParams
-	Body   *PostAuthLoginJSONRequestBody
-}
-
-type PostAuthLoginResponseObject interface {
-	VisitPostAuthLoginResponse(w http.ResponseWriter) error
-}
-
-type PostAuthLogin200JSONResponse Login
-
-func (response PostAuthLogin200JSONResponse) VisitPostAuthLoginResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(200)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogin400JSONResponse Error
-
-func (response PostAuthLogin400JSONResponse) VisitPostAuthLoginResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(400)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogin401JSONResponse struct{ UnauthorizedJSONResponse }
-
-func (response PostAuthLogin401JSONResponse) VisitPostAuthLoginResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(401)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogin426JSONResponse struct{ ClientOutdatedJSONResponse }
-
-func (response PostAuthLogin426JSONResponse) VisitPostAuthLoginResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(426)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogin429JSONResponse struct{ RateLimitedJSONResponse }
-
-func (response PostAuthLogin429JSONResponse) VisitPostAuthLoginResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(429)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogin500JSONResponse struct{ InternalJSONResponse }
-
-func (response PostAuthLogin500JSONResponse) VisitPostAuthLoginResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(500)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogin503JSONResponse struct{ SmsUnavailableJSONResponse }
-
-func (response PostAuthLogin503JSONResponse) VisitPostAuthLoginResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(503)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogoutRequestObject struct {
-	Params PostAuthLogoutParams
-}
-
-type PostAuthLogoutResponseObject interface {
-	VisitPostAuthLogoutResponse(w http.ResponseWriter) error
-}
-
-type PostAuthLogout204Response struct {
-}
-
-func (response PostAuthLogout204Response) VisitPostAuthLogoutResponse(w http.ResponseWriter) error {
-	w.WriteHeader(204)
-	return nil
-}
-
-type PostAuthLogout401JSONResponse struct{ UnauthorizedJSONResponse }
-
-func (response PostAuthLogout401JSONResponse) VisitPostAuthLogoutResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(401)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogout426JSONResponse struct{ ClientOutdatedJSONResponse }
-
-func (response PostAuthLogout426JSONResponse) VisitPostAuthLogoutResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(426)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogout500JSONResponse struct{ InternalJSONResponse }
-
-func (response PostAuthLogout500JSONResponse) VisitPostAuthLogoutResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(500)
-	_, err := buf.WriteTo(w)
-	return err
-}
-
-type PostAuthLogout503JSONResponse struct{ DataUnavailableJSONResponse }
-
-func (response PostAuthLogout503JSONResponse) VisitPostAuthLogoutResponse(w http.ResponseWriter) error {
-
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(response); err != nil {
-		return err
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(503)
-	_, err := buf.WriteTo(w)
-	return err
-}
 
 type GetAvatarRequestObject struct {
 	Avatar string `json:"avatar"`
@@ -8428,15 +7882,6 @@ func (response PostPolarisWebhook503JSONResponse) VisitPostPolarisWebhookRespons
 
 // StrictServerInterface represents all server handlers.
 type StrictServerInterface interface {
-	// PostAuthCode Disabled; Polaris is the only login path (was a +86 SMS code request)
-	// (POST /auth/code)
-	PostAuthCode(ctx context.Context, request PostAuthCodeRequestObject) (PostAuthCodeResponseObject, error)
-	// PostAuthLogin Disabled; Polaris is the only login path (was code login)
-	// (POST /auth/login)
-	PostAuthLogin(ctx context.Context, request PostAuthLoginRequestObject) (PostAuthLoginResponseObject, error)
-	// PostAuthLogout Disabled; Polaris is the only login path (was Trail Echo token logout)
-	// (POST /auth/logout)
-	PostAuthLogout(ctx context.Context, request PostAuthLogoutRequestObject) (PostAuthLogoutResponseObject, error)
 	// GetAvatar A 头像, to any logged-in caller
 	// (GET /avatars/{avatar})
 	GetAvatar(ctx context.Context, request GetAvatarRequestObject) (GetAvatarResponseObject, error)
@@ -8590,98 +8035,6 @@ type strictHandler struct {
 	ssi         StrictServerInterface
 	middlewares []StrictMiddlewareFunc
 	options     StrictHTTPServerOptions
-}
-
-// PostAuthCode operation middleware
-func (sh *strictHandler) PostAuthCode(w http.ResponseWriter, r *http.Request, params PostAuthCodeParams) {
-	var request PostAuthCodeRequestObject
-
-	request.Params = params
-
-	var body PostAuthCodeJSONRequestBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
-		return
-	}
-	request.Body = &body
-
-	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
-		return sh.ssi.PostAuthCode(ctx, request.(PostAuthCodeRequestObject))
-	}
-	for _, middleware := range sh.middlewares {
-		handler = middleware(handler, "PostAuthCode")
-	}
-
-	response, err := handler(r.Context(), w, r, request)
-
-	if err != nil {
-		sh.options.ResponseErrorHandlerFunc(w, r, err)
-	} else if validResponse, ok := response.(PostAuthCodeResponseObject); ok {
-		if err := validResponse.VisitPostAuthCodeResponse(w); err != nil {
-			sh.options.ResponseErrorHandlerFunc(w, r, err)
-		}
-	} else if response != nil {
-		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
-	}
-}
-
-// PostAuthLogin operation middleware
-func (sh *strictHandler) PostAuthLogin(w http.ResponseWriter, r *http.Request, params PostAuthLoginParams) {
-	var request PostAuthLoginRequestObject
-
-	request.Params = params
-
-	var body PostAuthLoginJSONRequestBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		sh.options.RequestErrorHandlerFunc(w, r, fmt.Errorf("can't decode JSON body: %w", err))
-		return
-	}
-	request.Body = &body
-
-	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
-		return sh.ssi.PostAuthLogin(ctx, request.(PostAuthLoginRequestObject))
-	}
-	for _, middleware := range sh.middlewares {
-		handler = middleware(handler, "PostAuthLogin")
-	}
-
-	response, err := handler(r.Context(), w, r, request)
-
-	if err != nil {
-		sh.options.ResponseErrorHandlerFunc(w, r, err)
-	} else if validResponse, ok := response.(PostAuthLoginResponseObject); ok {
-		if err := validResponse.VisitPostAuthLoginResponse(w); err != nil {
-			sh.options.ResponseErrorHandlerFunc(w, r, err)
-		}
-	} else if response != nil {
-		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
-	}
-}
-
-// PostAuthLogout operation middleware
-func (sh *strictHandler) PostAuthLogout(w http.ResponseWriter, r *http.Request, params PostAuthLogoutParams) {
-	var request PostAuthLogoutRequestObject
-
-	request.Params = params
-
-	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
-		return sh.ssi.PostAuthLogout(ctx, request.(PostAuthLogoutRequestObject))
-	}
-	for _, middleware := range sh.middlewares {
-		handler = middleware(handler, "PostAuthLogout")
-	}
-
-	response, err := handler(r.Context(), w, r, request)
-
-	if err != nil {
-		sh.options.ResponseErrorHandlerFunc(w, r, err)
-	} else if validResponse, ok := response.(PostAuthLogoutResponseObject); ok {
-		if err := validResponse.VisitPostAuthLogoutResponse(w); err != nil {
-			sh.options.ResponseErrorHandlerFunc(w, r, err)
-		}
-	} else if response != nil {
-		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
-	}
 }
 
 // GetAvatar operation middleware

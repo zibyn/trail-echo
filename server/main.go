@@ -211,8 +211,8 @@ func withMiddleware(next http.Handler, minClient int) http.Handler {
 	})
 }
 
-// ponytail: fixed windows (UTC-aligned), in memory (single instance, §3.2): the login limits and the
-// weather proxy's daily cell quotas.
+// ponytail: fixed windows (UTC-aligned), in memory (single instance, §3.2): the weather proxy's
+// daily call quotas.
 type limiter struct {
 	mu     sync.Mutex
 	max    int64

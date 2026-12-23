@@ -25,6 +25,7 @@ type config struct {
 	approvals   string
 	testLogins  string
 	hasTestList bool
+	backupFile  string
 }
 
 type approval struct {
@@ -74,7 +75,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) != 1 {
-		fmt.Fprintln(stderr, "usage: migrate-polaris plan|apply|check")
+		fmt.Fprintln(stderr, "usage: migrate-polaris plan|apply|check|finalize")
 		return 2
 	}
 	cfg, err := loadConfig()
@@ -101,8 +102,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		rep, code, err = runApply(ctx, db, cfg)
 	case "check":
 		rep, code, err = runCheck(ctx, db, cfg)
+	case "finalize":
+		rep, code, err = runFinalize(ctx, db, cfg)
 	default:
-		fmt.Fprintln(stderr, "usage: migrate-polaris plan|apply|check")
+		fmt.Fprintln(stderr, "usage: migrate-polaris plan|apply|check|finalize")
 		return 2
 	}
 	if err != nil {
@@ -131,6 +134,7 @@ func loadConfig() (config, error) {
 	c.mgmtID = strings.TrimSpace(os.Getenv("POLARIS_MANAGEMENT_CLIENT_ID"))
 	c.mgmtSecret = strings.TrimSpace(os.Getenv("POLARIS_MANAGEMENT_CLIENT_SECRET"))
 	c.approvals = strings.TrimSpace(os.Getenv("POLARIS_APPROVALS"))
+	c.backupFile = strings.TrimSpace(os.Getenv("POLARIS_BACKUP_FILE"))
 	if v, ok := os.LookupEnv("TEST_LOGINS"); ok && strings.TrimSpace(v) != "" {
 		c.testLogins, c.hasTestList = v, true
 	} else if ok {
@@ -317,7 +321,16 @@ type planItem struct {
 }
 
 func readUsers(ctx context.Context, db *dbPool) ([]userRow, error) {
-	rows, err := db.Query(ctx, "SELECT id, phone, polaris_issuer, polaris_sub FROM users ORDER BY id")
+	var archived bool
+	if err := db.QueryRow(ctx, "SELECT to_regclass('polaris_legacy_phones') IS NOT NULL").Scan(&archived); err != nil {
+		return nil, err
+	}
+	query := "SELECT id, phone, polaris_issuer, polaris_sub FROM users ORDER BY id"
+	if archived {
+		query = `SELECT u.id, COALESCE(u.phone, l.phone), u.polaris_issuer, u.polaris_sub
+			FROM users u LEFT JOIN polaris_legacy_phones l ON l.old_id = u.id ORDER BY u.id`
+	}
+	rows, err := db.Query(ctx, query)
 	if err != nil {
 		return nil, err
 	}

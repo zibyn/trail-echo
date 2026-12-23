@@ -9,6 +9,7 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.client.network.sockets.ConnectTimeoutException
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.HttpResponseData
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import java.net.SocketException
@@ -89,11 +90,14 @@ class TrailClientTest {
   @Test fun aPostIsNotSentTwice() = runTest {
     assertEquals("offline", failure { client { throw SocketException("Connection reset") }.postMe() })
     assertEquals(1, requests.size)
+    assertEquals(HttpMethod.Post, requests.single().method)
+    assertEquals("http://x/v1/me", requests.single().url.toString())
   }
 
   @Test fun anIdempotentPostGoesOnceMore() = runTest {
     failure { client { throw SocketException("Connection reset") }.postMe { idempotent() } }
     assertEquals(2, requests.size)
+    assertTrue(requests.all { it.method == HttpMethod.Post && it.url.toString() == "http://x/v1/me" })
   }
 
   @Test fun noNetworkIsNotRetried() = runTest {

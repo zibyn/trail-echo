@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -120,7 +119,7 @@ func login(t *testing.T, h http.Handler, subject string) string {
 func TestBearerRoutesRefuseMissingOrUnknownTokens(t *testing.T) {
 	h := authHandler(t)
 	for _, hdr := range [][]string{nil, {"Authorization", "Bearer nope"}, {"Authorization", "nope"}} {
-		for _, c := range []struct{ method, path string }{{"GET", "/v1/me"}, {"POST", "/v1/auth/logout"}} {
+		for _, c := range []struct{ method, path string }{{"GET", "/v1/me"}, {"DELETE", "/v1/me"}, {"POST", "/v1/teams"}} {
 			r := httptest.NewRequest(c.method, c.path, nil)
 			for i := 0; i < len(hdr); i += 2 {
 				r.Header.Set(hdr[i], hdr[i+1])
@@ -141,7 +140,6 @@ func TestBearerRoutesRefuseMissingOrUnknownTokens(t *testing.T) {
 func TestAllBearerRoutesRefuseAnonymous(t *testing.T) {
 	h := authHandler(t)
 	for _, c := range []struct{ method, path string }{
-		{"POST", "/v1/auth/logout"},
 		{"POST", "/v1/me"},
 		{"GET", "/v1/me"},
 		{"DELETE", "/v1/me"},
@@ -178,14 +176,5 @@ func TestAllBearerRoutesRefuseAnonymous(t *testing.T) {
 	// Health and version need no login either.
 	if w := get(h, "/v1/health"); w.Code != 200 {
 		t.Fatalf("health: %d %s", w.Code, w.Body)
-	}
-}
-
-// Aliyun's documented example for signature v1 (RPC): the same canonical string gives the same signature.
-func TestAliyunSignature(t *testing.T) {
-	q := url.Values{"Format": {"XML"}, "AccessKeyId": {"testid"}, "Action": {"DescribeRegions"}, "SignatureMethod": {"HMAC-SHA1"},
-		"SignatureNonce": {"3ee8c1b8-83d3-44af-a94f-4e0ad82fd6cf"}, "SignatureVersion": {"1.0"}, "Timestamp": {"2016-02-23T12:46:24Z"}, "Version": {"2014-05-26"}}
-	if got := aliyunSign("GET", q, "testsecret"); got != "OLeaidS1JvxuMvnyHOwuJ+uX5qY=" {
-		t.Fatalf("got %s", got)
 	}
 }

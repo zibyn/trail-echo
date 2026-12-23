@@ -191,33 +191,38 @@ func polarisTestServer(t *testing.T, op *fakePolaris) (http.Handler, *pgxpool.Po
 	return withMiddleware(routes(1, okDB, nil, nil, nil, nil, newAccounts(auth, pgUsers{db}), tm, cl), 1), db
 }
 
-// The old auth routes are retired: no SMS, token issuance or logout side effect.
-func TestPolarisBearerOldAuthRoutesAreDisabled(t *testing.T) {
+// The old auth routes are gone from the contract and the router; no old token or route works.
+func TestPolarisOldAuthRoutesAreGone(t *testing.T) {
 	op := newFakePolaris(t)
 	h, db := polarisTestServer(t, op)
 	for _, c := range []struct{ path, body string }{
 		{"/v1/auth/code", `{"phone":"13800138000"}`},
 		{"/v1/auth/login", `{"phone":"13800138000","code":"123456"}`},
+		{"/v1/auth/logout", ``},
 	} {
-		w := postJSON(h, c.path, c.body)
-		if w.Code != http.StatusUnauthorized || strings.TrimSpace(w.Body.String()) != `{"error":"unauthorized"}` {
-			t.Errorf("%s: got %d %s", c.path, w.Code, w.Body)
+		w := postJSON(h, c.path, c.body, "X-Client-Version", "10203")
+		if w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s: got %d %s, want 404 or 405", c.path, w.Code, w.Body)
 		}
 	}
 	var n int
 	if err := db.QueryRow(context.Background(), "SELECT count(*) FROM users").Scan(&n); err != nil || n != 0 {
 		t.Fatalf("old auth created users: %d %v", n, err)
 	}
-	var sessions int
-	if err := db.QueryRow(context.Background(), "SELECT count(*) FROM sessions").Scan(&sessions); err != nil || sessions != 0 {
-		t.Fatalf("old auth created sessions: %d %v", sessions, err)
+	var sessionsExists bool
+	if err := db.QueryRow(context.Background(), "SELECT to_regclass('sessions') IS NOT NULL").Scan(&sessionsExists); err != nil || sessionsExists {
+		t.Fatalf("fresh database still has a sessions table: %v %v", sessionsExists, err)
 	}
-	// The old logout route refuses even a valid Polaris bearer and does not log the account out.
+	// An old opaque Trail Echo token is refused; the removed logout route changes nothing.
+	oldToken := "8UDqhT_uy-_nnJQqb6bne_e0BBkA1r6gH30RNnFqL3c"
+	if w := do(h, "GET", "/v1/me", oldToken, ""); w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), `"unauthorized"`) {
+		t.Fatalf("old token: %d %s", w.Code, w.Body)
+	}
 	tok := op.accessToken(t, map[string]any{"sub": "subject-logout"})
 	if w := do(h, "POST", "/v1/me", tok, ""); w.Code != 200 {
 		t.Fatalf("provision: %d %s", w.Code, w.Body)
 	}
-	if w := do(h, "POST", "/v1/auth/logout", tok, ""); w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), `"unauthorized"`) {
+	if w := do(h, "POST", "/v1/auth/logout", tok, ""); w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("old logout: %d %s", w.Code, w.Body)
 	}
 	if w := do(h, "GET", "/v1/me", tok, ""); w.Code != 200 {
@@ -328,8 +333,10 @@ func TestPolarisMeUsersSchemaMigratesSafely(t *testing.T) {
 			avatar text
 		);
 		CREATE TABLE legacy_refs (id bigserial PRIMARY KEY, user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE);
+		CREATE TABLE sessions (token_hash bytea PRIMARY KEY, user_id bigint NOT NULL REFERENCES users ON DELETE CASCADE, created_at timestamptz NOT NULL DEFAULT now());
 		INSERT INTO users (id, phone, nickname, avatar) VALUES (7, '13800138000', '老王', 'a1');
-		INSERT INTO legacy_refs (user_id) VALUES (7);`); err != nil {
+		INSERT INTO legacy_refs (user_id) VALUES (7);
+		INSERT INTO sessions (token_hash, user_id) VALUES (decode('01','hex'), 7);`); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -346,6 +353,11 @@ func TestPolarisMeUsersSchemaMigratesSafely(t *testing.T) {
 	var refs int
 	if err := db.QueryRow(ctx, "SELECT count(*) FROM legacy_refs WHERE user_id = 7").Scan(&refs); err != nil || refs != 1 {
 		t.Fatalf("legacy foreign key: %d %v", refs, err)
+	}
+	// Startup never destroys legacy tables/data before the explicit finalize step.
+	var legacySessions int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM sessions WHERE user_id = 7").Scan(&legacySessions); err != nil || legacySessions != 1 {
+		t.Fatalf("legacy sessions destroyed at startup: %d %v", legacySessions, err)
 	}
 	// New accounts need no phone; the pair is all-or-nothing and unique when present.
 	var newID int64
@@ -373,6 +385,10 @@ func TestPolarisMeUsersSchemaMigratesSafely(t *testing.T) {
 		if _, err := db.Exec(ctx, usersSchema); err != nil {
 			t.Fatalf("usersSchema on empty DB: %v", err)
 		}
+	}
+	var freshSessions bool
+	if err := db.QueryRow(ctx, "SELECT to_regclass('sessions') IS NOT NULL").Scan(&freshSessions); err != nil || freshSessions {
+		t.Fatalf("fresh schema created sessions: %v %v", freshSessions, err)
 	}
 	if _, err := db.Exec(ctx, "INSERT INTO users (polaris_issuer, polaris_sub, nickname) VALUES ('https://issuer', 'sub-3', '岩羊02')"); err != nil {
 		t.Fatalf("insert on fresh schema: %v", err)

@@ -50,12 +50,12 @@ services:
       QWEATHER_PROJECT_ID: ${QWEATHER_PROJECT_ID:-}
       QWEATHER_KEY_ID: ${QWEATHER_KEY_ID:-}
       QWEATHER_PRIVATE_KEY_PATH: ${QWEATHER_PRIVATE_KEY_PATH:-}
-      # 登录验证码 (阿里云号码认证 · 短信认证)
-      SMS_ACCESS_KEY_ID: ${SMS_ACCESS_KEY_ID:-}
-      SMS_ACCESS_KEY_SECRET: ${SMS_ACCESS_KEY_SECRET:-}
-      SMS_SIGN_NAME: ${SMS_SIGN_NAME:-}
-      SMS_TEMPLATE_CODE: ${SMS_TEMPLATE_CODE:-}
-      TEST_LOGINS: ${TEST_LOGINS:-}
+      # Polaris identity (deploy/README.md): the issuer, Trail Echo API audience and native public client.
+      POLARIS_ISSUER: ${POLARIS_ISSUER:?set in .env}
+      POLARIS_AUDIENCE: ${POLARIS_AUDIENCE:?set in .env}
+      POLARIS_CLIENT_ID: ${POLARIS_CLIENT_ID:?set in .env}
+      # Standard Webhooks secret for POST /v1/webhooks/polaris (user.deleted).
+      POLARIS_WEBHOOK_SECRET: ${POLARIS_WEBHOOK_SECRET:-}
       IMAGES_DIR: /app/images # 队伍对话 photos
     # The image runs as nonroot (65532): the .pem must be readable by it, images/ writable (deploy/README.md).
     volumes: ["./certs:/app/certs:ro", "./images:/app/images"]
