@@ -80,8 +80,8 @@ import com.starsdom.trail.offline.Corridor
 import com.starsdom.trail.offline.corridor
 import com.starsdom.trail.recording.Cell
 import com.starsdom.trail.recording.CellRow
-import com.starsdom.trail.recording.Check
 import com.starsdom.trail.recording.DrawerTopLine
+import com.starsdom.trail.recording.PreTripResult
 import com.starsdom.trail.recording.PreTripRow
 import com.starsdom.trail.recording.Speech
 import com.starsdom.trail.recording.spokenRow
@@ -170,8 +170,8 @@ fun ColumnScope.TrackDetail(
   imported: Boolean,
   recording: Boolean,
   teamTrack: Boolean,
-  /** The 出发前检查's items not right, on the 参考轨迹 (empty on others and when all are). */
-  preTrip: Set<Check>,
+  /** The 出发前检查 on the 参考轨迹; null on other tracks. */
+  preTrip: PreTripResult?,
   onPreTrip: () -> Unit,
   onBack: () -> Unit,
   onWeather: () -> Unit,
@@ -255,7 +255,7 @@ fun ColumnScope.TrackDetail(
   if (stop != DrawerStop.Peek) Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = Space.L, end = Space.L, bottom = Space.L)) {
     ElevationProfile(profile, Modifier.fillMaxWidth().height(120.dp).padding(vertical = Space.XS), stats.distanceM, color, atM = here?.atM.orEmpty())
     DirectionRow(reversed, onReversed)
-    PreTripRow(preTrip, onPreTrip)
+    preTrip?.let { PreTripRow(it, onPreTrip) }
   }
 }
 

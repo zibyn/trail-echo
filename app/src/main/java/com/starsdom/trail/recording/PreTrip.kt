@@ -44,19 +44,62 @@ enum class Check(@StringRes val label: Int, @DrawableRes val icon: Int, @StringR
   Offline(R.string.check_offline, R.drawable.map_wght500_24px, R.string.action_download, R.string.remind_offline),
 }
 
+/** What the offline map check looked at: the 参考轨迹, or without one where I am. */
+enum class OfflineTarget { Track, Nearby }
+
+/**
+ * Whether the offline map is there (01): [Covered] by a completed local package; [Uncovered] (with an executable
+ * [Uncovered.download] only online); [Unknown] when there's no target to check yet.
+ */
+sealed interface OfflineStatus {
+  data object Covered : OfflineStatus
+  data class Uncovered(val target: OfflineTarget, val download: Boolean) : OfflineStatus
+  data object Unknown : OfflineStatus
+}
+
 /**
  * The phone as it is: location permission [precise] (approximate isn't enough), the system location switch, whether
- * notifications show, battery optimisation off for us, and whether the 参考轨迹 (or, without one, where I am) is in
- * an offline package — offline, there's nothing to download, so that one passes.
+ * notifications show, battery optimisation off for us, and how the 离线地图 covers the 参考轨迹 (or, without one,
+ * where I am).
  */
-data class PhoneState(val precise: Boolean, val locationOn: Boolean, val notifications: Boolean, val batteryUnrestricted: Boolean, val offlineCovered: Boolean)
+data class PhoneState(val precise: Boolean, val locationOn: Boolean, val notifications: Boolean, val batteryUnrestricted: Boolean, val offline: OfflineStatus)
+
+/** The 出发前检查's result, shared by 设置, 轨迹详情, the 小抽屉 and the reminders: what isn't right and the offline detail. */
+data class PreTripResult(val failing: Set<Check>, val offline: OfflineStatus)
 
 fun failing(s: PhoneState): Set<Check> = buildSet {
   if (!s.precise) add(Check.Precise)
   if (!s.locationOn) add(Check.LocationOn)
   if (!s.notifications) add(Check.Notifications)
   if (!s.batteryUnrestricted) add(Check.Battery)
-  if (!s.offlineCovered) add(Check.Offline)
+  if (s.offline !is OfflineStatus.Covered) add(Check.Offline)
+}
+
+fun preTrip(s: PhoneState): PreTripResult = PreTripResult(failing(s), s.offline)
+
+/**
+ * Whether the 参考轨迹, or without one where I am, is covered by the completed offline [packages] (their request
+ * bodies). [reference] is the track's segments, null while it loads; [here] is where I am, null without a fix.
+ * [online] only says whether an uncovered target can be downloaded now.
+ */
+fun offlineStatus(
+  online: Boolean,
+  hasReference: Boolean,
+  reference: List<List<TrackPoint>>?,
+  here: TrackPoint?,
+  packages: List<String>,
+): OfflineStatus {
+  if (hasReference) {
+    val points = reference?.flatten() ?: return OfflineStatus.Unknown
+    if (points.isEmpty()) return OfflineStatus.Unknown
+    val step = maxOf(1, points.size / 50)
+    val sampled = points.filterIndexed { i, _ -> i % step == 0 || i == points.lastIndex }
+    return if (sampled.all { covered(it.lat, it.lon, packages) }) OfflineStatus.Covered
+    else OfflineStatus.Uncovered(OfflineTarget.Track, download = online)
+  }
+  val at = here ?: return OfflineStatus.Unknown
+  return if (covered(at.lat, at.lon, packages)) OfflineStatus.Covered
+  else OfflineStatus.Uncovered(OfflineTarget.Nearby, download = online)
 }
 
 /** Skipped this many times in a row, it's no longer brought up on starting (§8.3 第 4 条). */
@@ -68,6 +111,13 @@ const val SKIPS_ENOUGH = 3
  */
 fun reminders(failing: Set<Check>, skips: (Check) -> Int, online: Boolean): List<Check> =
   listOf(Check.Battery, Check.Offline, Check.Notifications).filter { it in failing && skips(it) < SKIPS_ENOUGH && (it != Check.Offline || online) }
+
+/**
+ * The 连跳 counts kept after reading the phone (§8.3 第 4 条): a check confirmed right starts over (01: offline only
+ * when actually covered); one still not right, or not confirmed, keeps its count.
+ */
+fun keptSkips(failing: Set<Check>, skips: Map<Check, Int>): Map<Check, Int> =
+  skips.filter { (c, n) -> c in failing && n > 0 }
 
 /** Whether ([lat], [lon]) is in a package made from one of [requests]: inside its box, or within its track's 2 km corridor. */
 fun covered(lat: Double, lon: Double, requests: List<String>): Boolean = requests.any { r ->
@@ -84,16 +134,17 @@ fun brandNote(manufacturer: String): Boolean =
 
 /**
  * The 出发前检查 小抽屉 (C6-15…17): the five, each ✓ or its button ([onFix]); under 电池优化, on the [brand]s that need it,
- * a line and 去开启 ([onAppSettings]).
+ * a line and 去开启 ([onAppSettings]). 离线地图 says why it isn't covered and only offers 下载 when that can be done (01).
  */
 @Composable
-fun PreTripSheet(notRight: Set<Check>, brand: Boolean, onFix: (Check) -> Unit, onAppSettings: () -> Unit, onClose: () -> Unit, modifier: Modifier) =
+fun PreTripSheet(result: PreTripResult, brand: Boolean, onFix: (Check) -> Unit, onAppSettings: () -> Unit, onClose: () -> Unit, modifier: Modifier) =
   ActionSheet(stringResource(R.string.pretrip), modifier, onClose) {
     for (c in Check.entries) {
       Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(c.label), Modifier.weight(1f))
-        if (c in notRight) TextButton({ onFix(c) }, Modifier.heightIn(min = 48.dp)) { Text(stringResource(c.action)) }
-        else Text("✓", Modifier.padding(horizontal = Space.M), MaterialTheme.colorScheme.primary)
+        if (c !in result.failing) Text("✓", Modifier.padding(horizontal = Space.M), MaterialTheme.colorScheme.primary)
+        else if (c == Check.Offline) OfflineCheckCell(result.offline, onFix)
+        else TextButton({ onFix(c) }, Modifier.heightIn(min = 48.dp)) { Text(stringResource(c.action)) }
       }
       if (c == Check.Battery && brand) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(stringResource(R.string.check_brand), Modifier.weight(1f), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
@@ -102,16 +153,30 @@ fun PreTripSheet(notRight: Set<Check>, brand: Boolean, onFix: (Check) -> Unit, o
     }
   }
 
+@Composable
+private fun OfflineCheckCell(offline: OfflineStatus, onFix: (Check) -> Unit) {
+  when (offline) {
+    is OfflineStatus.Uncovered -> {
+      val target = stringResource(if (offline.target == OfflineTarget.Track) R.string.check_offline_track else R.string.check_offline_nearby)
+      val reason = if (offline.download) target else stringResource(R.string.check_offline_need_network, target)
+      Text(reason, Modifier.padding(horizontal = Space.XS), MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+      if (offline.download) TextButton({ onFix(Check.Offline) }, Modifier.heightIn(min = 48.dp)) { Text(stringResource(Check.Offline.action)) }
+    }
+    OfflineStatus.Unknown -> Text(stringResource(R.string.check_offline_unknown), Modifier.padding(horizontal = Space.XS), MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+    OfflineStatus.Covered -> Text("✓", Modifier.padding(horizontal = Space.M), MaterialTheme.colorScheme.primary)
+  }
+}
+
 /** 轨迹详情's row on the 参考轨迹 (C2-61): 「出发前检查」, the icons of what isn't right, ›; none when all is. */
 @Composable
-fun PreTripRow(notRight: Set<Check>, onClick: () -> Unit) {
-  if (notRight.isEmpty()) return
+fun PreTripRow(result: PreTripResult, onClick: () -> Unit) {
+  if (result.failing.isEmpty()) return
   Row(
     Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(onClick = onClick),
     verticalAlignment = Alignment.CenterVertically,
   ) {
     Text(stringResource(R.string.pretrip) + " ·", Modifier.padding(end = Space.XS))
-    for (c in Check.entries.filter { it in notRight }) Icon(c.icon, stringResource(c.label), Modifier.padding(end = Space.XXS), MaterialTheme.colorScheme.error, 20.dp)
+    for (c in Check.entries.filter { it in result.failing }) Icon(c.icon, stringResource(c.label), Modifier.padding(end = Space.XXS), MaterialTheme.colorScheme.error, 20.dp)
     Spacer(Modifier.weight(1f))
     Icon(R.drawable.chevron_right_wght500_24px, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
   }

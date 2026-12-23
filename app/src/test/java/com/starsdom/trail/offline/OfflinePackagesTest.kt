@@ -129,6 +129,17 @@ class OfflinePackagesTest {
     assertEquals(null, readPackage(dir)!!.outline)
   }
 
+  // 01: only completed packages count as local coverage; a download still staging or half-written doesn't.
+  @Test fun completedPackagesSkipStagingAndIncompleteDirs() {
+    val dir = kotlin.io.path.createTempDirectory("packages").toFile()
+    val good = java.io.File(dir, "1000").apply { mkdirs() }
+    writePackage(OfflinePackage(good, "a", "v1", bboxRequest(1.0, 2.0, 3.0, 4.0), 7))
+    val staging = java.io.File(dir, ".staging").apply { mkdirs() }
+    writePackage(OfflinePackage(staging, "b", "v1", bboxRequest(1.0, 2.0, 3.0, 4.0), 7))
+    java.io.File(dir, "2000").apply { mkdirs(); java.io.File(this, "meta.json").writeText("{") }
+    assertEquals(listOf("a"), readPackages(dir).map { it.name })
+  }
+
   // C6-60: 「6.8 MB · 10月3日」, 「6.8 MB · 可更新」, 「42%」 while it downloads.
   @Test fun packageLineSaysSizeAndDateOrWhatsGoingOn() {
     val day = java.util.Calendar.getInstance().apply { set(2026, 9, 3, 12, 0) }.timeInMillis

@@ -212,7 +212,7 @@ import com.starsdom.trail.offline.nearbyBbox
 import com.starsdom.trail.offline.outlineBox
 import com.starsdom.trail.offline.packageOutline
 import com.starsdom.trail.offline.pmtilesKind
-import com.starsdom.trail.offline.readPackage
+import com.starsdom.trail.offline.readPackages
 import com.starsdom.trail.offline.storage
 import com.starsdom.trail.offline.trackRequest
 import com.starsdom.trail.offline.trailClient
@@ -228,16 +228,21 @@ import com.starsdom.trail.recording.PREF_OFF_TRACK
 import com.starsdom.trail.recording.PREF_REFERENCE
 import com.starsdom.trail.recording.PREF_TRACK_REVERSED
 import com.starsdom.trail.recording.PREF_TRACK_START
+import com.starsdom.trail.recording.OfflineStatus
+import com.starsdom.trail.recording.OfflineTarget
 import com.starsdom.trail.recording.PhoneState
+import com.starsdom.trail.recording.PreTripResult
 import com.starsdom.trail.recording.PreTripSheet
+import com.starsdom.trail.recording.offlineStatus
+import com.starsdom.trail.recording.preTrip
 import com.starsdom.trail.recording.RecordingNow
 import com.starsdom.trail.recording.RecordingService
 import com.starsdom.trail.recording.Reference
 import com.starsdom.trail.recording.battery
 import com.starsdom.trail.recording.brandNote
 import com.starsdom.trail.recording.buzz
-import com.starsdom.trail.recording.covered
 import com.starsdom.trail.recording.failing
+import com.starsdom.trail.recording.keptSkips
 import com.starsdom.trail.recording.reminders
 import com.starsdom.trail.search.Place
 import com.starsdom.trail.search.SearchScreen
@@ -927,10 +932,18 @@ class MainActivity : ComponentActivity() {
       var measureTo by remember { mutableStateOf<Position?>(null) }
       val trackList = rememberLazyListState()
       val update by Updates.available.collectAsState()
+      val me = rememberMyLocation()
       // 出发前检查 as the phone is now: read again on coming back (from a system dialog or settings) and as things change.
-      // Only while something shows it: reading it isn't free.
+      // Only while something shows it: reading it isn't free. A new fix, package or loaded 参考轨迹 updates it in place.
       val preTripShown = Page.PreTrip in pages || Page.Settings in pages || detailTrack != null && detailTrack == referenceTrack
-      val preTripFailing = remember(preTripShown, resumes, locationOn, filesVersion, referenceDetail, online) { if (preTripShown) failing(phoneState()) else emptySet() }
+      val mapFix = me.lastLocation?.position
+      val preTripHere = remember(mapFix, resumes, locationOn) {
+        mapFix?.let { TrackPoint(0, it.latitude, it.longitude, null) }
+          ?: currentFix()?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }
+      }
+      val preTrip = remember(preTripShown, resumes, locationOn, filesVersion, trashedFiles, referenceTrack, referenceDetail, online, preTripHere) {
+        if (preTripShown) preTrip(phoneState(preTripHere)) else PreTripResult(emptySet(), OfflineStatus.Unknown)
+      }
       // 轨迹详情's height in the drawer, and its 窄条's, which the map's keys stand on.
       var detailStop by rememberSaveable { mutableStateOf(DrawerStop.Peek) }
       var peekHeight by remember { mutableStateOf(TrackPeekHeight) }
@@ -958,7 +971,6 @@ class MainActivity : ComponentActivity() {
       var follow by remember { mutableStateOf(Follow.Off) }
       // The compass was tapped while following: level the map on the way back onto me.
       var level by remember { mutableStateOf(false) }
-      val me = rememberMyLocation()
       val state = rememberMapState(
         baseStyle = BaseStyle.Json(style),
         // §8.1: all of China until there's a fix.
@@ -1808,7 +1820,7 @@ class MainActivity : ComponentActivity() {
                               imported = d.imported,
                               recording = id == recording,
                               teamTrack = team?.let { isTeamTrack(it, id) } == true,
-                              preTrip = if (id == referenceTrack) preTripFailing else emptySet(),
+                              preTrip = if (id == referenceTrack) preTrip else null,
                               onPreTrip = { pages.open(Page.PreTrip) },
                               onBack = { drawers = drawers.without(shown) },
                               onWeather = { pages.open(Page.Weather(WeatherPlace.Track(id))) },
@@ -2026,7 +2038,7 @@ class MainActivity : ComponentActivity() {
                 SettingsScreen(
                   account != null, nickname, myAvatar,
                   lastSync = remember(syncOn, pulled) { lastSyncText().takeIf { syncOn } },
-                  preTripFailing = preTripFailing,
+                  preTrip = preTrip,
                   leftHanded = leftHanded,
                   onLeftHanded = { leftHanded = it; prefs.edit().putBoolean(PREF_LEFT_HANDED, it).apply() },
                   offTrackM = offTrackM,
@@ -2058,7 +2070,7 @@ class MainActivity : ComponentActivity() {
               // 出发前检查 (§8.3 第 5 条) from 设置 or 轨迹详情: a 整页 drawn as a bottom panel, over whichever is on top (#198).
               entry<Page.PreTrip> {
                 Box(Modifier.fillMaxSize()) {
-                  PreTripSheet(preTripFailing, brandNote(Build.MANUFACTURER), ::fixCheck, ::openAppSettings, { pages.remove(Page.PreTrip) }, Modifier.align(Alignment.BottomCenter))
+                  PreTripSheet(preTrip, brandNote(Build.MANUFACTURER), ::fixCheck, ::openAppSettings, { pages.remove(Page.PreTrip) }, Modifier.align(Alignment.BottomCenter))
                 }
               }
               // 关于、数据来源 over the 我的轨迹 drawer too (#195); 关于 can open over it from the upgrade prompt.
@@ -2218,8 +2230,7 @@ class MainActivity : ComponentActivity() {
     return withImports(base, importsDir.listFiles().orEmpty().sortedBy { it.name }.mapNotNull(::importOf))
   }
 
-  private fun packages(): List<OfflinePackage> =
-    packagesDir.listFiles().orEmpty().filter { it.isDirectory && !it.name.startsWith(".") }.sortedBy { it.name }.mapNotNull(::readPackage)
+  private fun packages(): List<OfflinePackage> = readPackages(packagesDir)
 
   /** 下载附近 (§8.2 第 11 条): about 20 × 20 km around the point, at once; named 「{地名}附近」 (C2-92), [name] if known. */
   private fun downloadNearby(lat: Double, lon: Double, name: String?) {
@@ -3109,29 +3120,19 @@ class MainActivity : ComponentActivity() {
   }
 
   /** The phone as the 出发前检查 reads it (§8.3 第 1 条), now. */
-  private fun phoneState() = PhoneState(
+  private fun phoneState(here: TrackPoint? = currentFix()?.let { TrackPoint(it.time, it.latitude, it.longitude, null) }) = PhoneState(
     precise = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED,
     locationOn = LocationManagerCompat.isLocationEnabled(getSystemService(LocationManager::class.java)),
     notifications = NotificationManagerCompat.from(this).areNotificationsEnabled(),
     batteryUnrestricted = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName),
-    offlineCovered = !online || offlineCovered(),
+    offline = offlineStatus(
+      online = online,
+      hasReference = referenceTrack != null,
+      reference = referenceDetail?.takeIf { it.id == referenceTrack }?.segments,
+      here = here,
+      packages = packages().filter { it.dir !in trashedFiles }.map { it.request },
+    ),
   )
-
-  /**
-   * The 参考轨迹 (some 50 points along it), or without one where I am, is in the offline packages; not knowing
-   * where I am, it is.
-   */
-  // ponytail: reads every package's meta on the main thread; fine for a few, cache by filesVersion if not.
-  private fun offlineCovered(): Boolean {
-    val requests = packages().map { it.request }
-    referenceTrack?.let {
-      val points = referenceDetail?.segments.orEmpty().flatten()
-      val step = maxOf(1, points.size / 50)
-      return points.filterIndexed { i, _ -> i % step == 0 || i == points.lastIndex }.all { covered(it.lat, it.lon, requests) }
-    }
-    val at = currentFix() ?: return true
-    return covered(at.latitude, at.longitude, requests)
-  }
 
   /** Puts [c] right (C6-16): the system's own dialog or settings, or the download. */
   private fun fixCheck(c: Check) {
@@ -3154,9 +3155,21 @@ class MainActivity : ComponentActivity() {
   /** The 离线地图 the 出发前检查 asks for: along the 参考轨迹, else around where I am. */
   private fun downloadForTrip() {
     if (!online) return run { hint = Hint(getString(R.string.reason_offline)) }
-    referenceDetail?.let { return downloadPackage(it.name, trackRequest(it.segments)) }
-    val at = currentFix() ?: return run { hint = failHint(R.string.result_download_failed, R.string.reason_weak_fix) }
-    downloadNearby(at.latitude, at.longitude, null)
+    when (val offline = phoneState().offline) {
+      is OfflineStatus.Uncovered -> when (offline.target) {
+        OfflineTarget.Track -> {
+          val d = referenceDetail
+          if (d == null || d.segments.flatten().isEmpty()) return run { hint = Hint(getString(R.string.check_offline_unknown)) }
+          downloadPackage(d.name, trackRequest(d.segments))
+        }
+        OfflineTarget.Nearby -> {
+          val at = currentFix() ?: return run { hint = failHint(R.string.result_download_failed, R.string.reason_weak_fix) }
+          downloadNearby(at.latitude, at.longitude, null)
+        }
+      }
+      OfflineStatus.Unknown -> hint = Hint(getString(R.string.check_offline_unknown))
+      OfflineStatus.Covered -> {}
+    }
   }
 
   private fun openNotificationSettings() = startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
@@ -3167,9 +3180,10 @@ class MainActivity : ComponentActivity() {
    */
   private fun remind() {
     val failing = failing(phoneState())
-    // 「连跳」: right since, the count starts over.
-    prefs.edit().apply { for (c in Check.entries) if (c !in failing) remove(PREF_SKIPS + c.name) }.apply()
-    showReminders(reminders(failing, { prefs.getInt(PREF_SKIPS + it.name, 0) }, online))
+    // 「连跳」: right since, the count starts over; unknown or offline keeps it (01).
+    val kept = keptSkips(failing, Check.entries.associateWith { prefs.getInt(PREF_SKIPS + it.name, 0) })
+    prefs.edit().apply { for (c in Check.entries) if (c !in kept) remove(PREF_SKIPS + c.name) }.apply()
+    showReminders(reminders(failing, { kept[it] ?: 0 }, online))
   }
 
   /** [due] as the reminders up, in place of any still waiting from before; answered, each leaves the set. */

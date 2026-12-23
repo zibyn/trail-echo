@@ -44,6 +44,7 @@ import com.starsdom.trail.BuildConfig
 import com.starsdom.trail.R
 import com.starsdom.trail.account.Avatar
 import com.starsdom.trail.recording.Check
+import com.starsdom.trail.recording.PreTripResult
 import com.starsdom.trail.track.ActionSheet
 import com.starsdom.trail.track.OFF_TRACK_CHOICES
 import java.io.File
@@ -81,7 +82,7 @@ fun SettingsScreen(
   avatar: String?,
   /** When 同步 last went through (HH:mm), while it's on. */
   lastSync: String?,
-  preTripFailing: Set<Check>,
+  preTrip: PreTripResult,
   leftHanded: Boolean,
   onLeftHanded: (Boolean) -> Unit,
   offTrackM: Int,
@@ -118,8 +119,8 @@ fun SettingsScreen(
       // C6-13: the icons of what isn't right, or ✓.
       SettingRow(R.drawable.check_box_wght500_24px, stringResource(R.string.pretrip), onPreTrip) {
         val allPass = stringResource(R.string.pretrip_all_pass)
-        if (preTripFailing.isEmpty()) Text("✓", Modifier.semantics { contentDescription = allPass }, MaterialTheme.colorScheme.primary)
-        else for (c in Check.entries.filter { it in preTripFailing }) Icon(c.icon, stringResource(c.label), Modifier.padding(start = Space.XXS), MaterialTheme.colorScheme.error, 20.dp)
+        if (preTrip.failing.isEmpty()) Text("✓", Modifier.semantics { contentDescription = allPass }, MaterialTheme.colorScheme.primary)
+        else for (c in Check.entries.filter { it in preTrip.failing }) Icon(c.icon, stringResource(c.label), Modifier.padding(start = Space.XXS), MaterialTheme.colorScheme.error, 20.dp)
         Icon(R.drawable.chevron_right_wght500_24px, null, tint = onSurfaceVariant)
       }
       Section(R.string.section_record)

@@ -287,6 +287,10 @@
   <string name="remind_battery">🔋 锁屏后可能停止记录 %1$d/%2$d</string>
   <string name="remind_offline">🗺 这里还没离线地图 %1$d/%2$d</string>
   <string name="remind_notifications">通知关着 · 收不到偏离提醒 %1$d/%2$d</string>
+  <string name="check_offline_track">沿线无离线地图</string>
+  <string name="check_offline_nearby">附近无离线地图</string>
+  <string name="check_offline_need_network">%1$s · 联网后下载</string>
+  <string name="check_offline_unknown">暂无法确认</string>
   <!-- 离线地图 (⑥ C6-56…63) -->
   <string name="offline_summary">共 %1$s · 手机剩余 %2$s</string>
   <string name="offline_empty">长按地图就能下载附近</string>

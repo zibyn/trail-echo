@@ -204,6 +204,10 @@ fun readPackage(dir: File): OfflinePackage? = runCatching {
   )
 }.getOrNull()
 
+/** The completed packages under [dir]: hidden staging dirs and dirs without a readable meta.json are out (01). */
+fun readPackages(dir: File): List<OfflinePackage> =
+  dir.listFiles().orEmpty().filter { it.isDirectory && !it.name.startsWith(".") }.sortedBy { it.name }.mapNotNull(::readPackage)
+
 /** Headers the API wants on every request, map tiles included: the device ID and the version gate. */
 fun apiHeaders(deviceId: String, clientVersion: Long) = mapOf("X-Device-Id" to deviceId, "X-Client-Version" to clientVersion.toString())
 
